@@ -36,6 +36,14 @@ void uart0_init(void);
 void uart0_sendStr(const char *str);
 
 /**
+ * @brief  非阻塞读取 1 个 UART0 接收字节
+ * @param  byte 输出字节指针
+ * @return 1=读到字节, 0=无数据或参数无效
+ * @note   供应用层调试任务解析串口命令使用；不会阻塞控制任务。
+ */
+int uart0_readByteNonBlock(uint8_t *byte);
+
+/**
  * @brief  UART0 发送任务入口 (心跳 + 堆监控)
  * @param  arg  任务参数 (未使用)
  * @note   需通过 xTaskCreate() 创建

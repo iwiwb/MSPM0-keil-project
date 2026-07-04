@@ -96,6 +96,15 @@ void uart0_sendStr(const char *str)
     uart0_txUnlock();
 }
 
+int uart0_readByteNonBlock(uint8_t *byte)
+{
+    if (byte == NULL || xRxQueue == NULL) {
+        return 0;
+    }
+
+    return (xQueueReceive(xRxQueue, byte, 0) == pdTRUE) ? 1 : 0;
+}
+
 /**
  * @brief  libc write() 重定向: printf → UART0
  * @param  fd    文件描述符 (忽略)

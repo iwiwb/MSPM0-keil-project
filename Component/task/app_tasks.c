@@ -51,6 +51,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "UART/uart0.h"          /* 调试串口 (printf 重定向 + 收发双任务) */
 /* ═══════════════════════════════════════════════════════════════════════════
  *  数据结构定义
@@ -94,7 +96,7 @@ typedef struct {
 
 /**
  * @def PID_DEFAULT_KD_MILLI
- * @brief 微分系数 × 1000，实际 Kd = 0（未引入微分项，避免编码器噪声放大）
+ * @brief 微分系数 × 1000，实际 Kd = 0（速度环先关闭 D 项，避免放大编码器量化噪声）
  */
 #define PID_DEFAULT_KD_MILLI        0
 
@@ -107,13 +109,21 @@ typedef struct {
 #define PID_OUTPUT_MAX              (80)
 
 /**
+ * @def SPEED_RAMP_STEP_RPM
+ * @brief 速度目标斜坡步进，每 50ms 最多变化 30RPM，降低换档/反向冲击
+ */
+#define SPEED_RAMP_STEP_RPM         30
+
+/**
  * @brief 速度闭环状态快照（通过 status_queue 传递给 OLED 显示）
  */
 typedef struct {
     uint32_t seq;              /* 消息序号（调试用） */
     uint32_t t_ms;             /* FreeRTOS 滴答计数（调试用） */
-    int32_t  left_target_rpm;  /* 左轮目标速度 (RPM) */
-    int32_t  right_target_rpm; /* 右轮目标速度 (RPM) */
+    int32_t  left_target_rpm;  /* 左轮最终目标速度 (RPM) */
+    int32_t  right_target_rpm; /* 右轮最终目标速度 (RPM) */
+    int32_t  left_setpoint_rpm;  /* 左轮斜坡后内部目标 (RPM) */
+    int32_t  right_setpoint_rpm; /* 右轮斜坡后内部目标 (RPM) */
     int32_t  left_rpm;         /* 左轮实测速度 (RPM, 已滤波) */
     int32_t  right_rpm;        /* 右轮实测速度 (RPM, 已滤波) */
     int32_t  left_pwm;         /* 左轮 PID 输出占空比 (-50 ~ 50) */
@@ -158,6 +168,17 @@ static QueueHandle_t g_target_speed_queue = NULL;  /* 按键/巡线 → 速度�
 /* ── 任务句柄 (Task Handle): ISR 中发送任务通知 ── */
 static TaskHandle_t g_mpu_task_handle       = NULL;  /* MPU6050 姿态任务 */
 static TaskHandle_t g_speed_loop_task_handle = NULL;  /* 速度闭环控制任务 */
+
+/* ── PID 串口调参状态：命令解析尽量放在 debug_print_task，这里仅保留闭环必须读取的状态 ── */
+static volatile int32_t  g_pid_kp_milli  = PID_DEFAULT_KP_MILLI;
+static volatile int32_t  g_pid_ki_milli  = PID_DEFAULT_KI_MILLI;
+static volatile int32_t  g_pid_kd_milli  = PID_DEFAULT_KD_MILLI;
+static volatile int32_t  g_pid_out_min   = PID_OUTPUT_MIN;
+static volatile int32_t  g_pid_out_max   = PID_OUTPUT_MAX;
+static volatile uint32_t g_pid_cfg_seq   = 0;
+static volatile bool     g_control_enable = true;
+static volatile bool     g_control_estop  = false;
+static volatile bool     g_debug_tel_enable = true;
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  公开接口实现
@@ -207,6 +228,26 @@ static int32_t encoder_delta_to_rpm10_by_period(int32_t delta, uint32_t period_m
     /* 600000  = 60s/min × 1000ms/s × 10（放大10倍） */
     return (int32_t)(((int64_t)delta * 600000) /
                      ((int64_t)ENCODER_COUNTS_PER_REV * period_ms));
+}
+
+/**
+ * @brief  按固定步长逼近目标速度，避免阶跃目标造成机械冲击
+ */
+static int32_t speed_ramp_step(int32_t current, int32_t target, int32_t step)
+{
+    if (current < target) {
+        current += step;
+        if (current > target) {
+            current = target;
+        }
+    } else if (current > target) {
+        current -= step;
+        if (current < target) {
+            current = target;
+        }
+    }
+
+    return current;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -382,6 +423,13 @@ static void speed_loop_task(void *pvParameters)
     int32_t left_rpm10_filt  = 0;
     int32_t right_rpm10_filt = 0;
 
+    /* ── 最终目标与斜坡后内部目标，PID 使用 setpoint，避免换档/反向冲击 ── */
+    int32_t left_cmd_target_rpm = 0;
+    int32_t right_cmd_target_rpm = 0;
+    int32_t left_setpoint_rpm = 0;
+    int32_t right_setpoint_rpm = 0;
+    uint32_t pid_cfg_seq_seen = g_pid_cfg_seq;
+
     /* ── 编码器增量累加器 (50ms 窗口内累加 5 次 10ms 采样) ── */
     int32_t  left_delta_sum  = 0;
     int32_t  right_delta_sum = 0;
@@ -427,8 +475,10 @@ static void speed_loop_task(void *pvParameters)
         /* ── 第 1 步: 检查是否有新的目标速度 (来自按键/巡线) ──
          * xQueueReceive(0) = 非阻塞读取, 有新值才取出 */
         if (xQueueReceive(g_target_speed_queue, &new_target, 0) == pdPASS) {
-            status.left_target_rpm  = new_target.left_rpm;
-            status.right_target_rpm = new_target.right_rpm;
+            left_cmd_target_rpm = new_target.left_rpm;
+            right_cmd_target_rpm = new_target.right_rpm;
+            status.left_target_rpm  = left_cmd_target_rpm;
+            status.right_target_rpm = right_cmd_target_rpm;
             status.gear_index = -1;  /* 非档位模式 (如手动/巡线) */
 
             /* 尝试匹配档位: 如果左右目标一致且在档位表中, 记录档位索引 */
@@ -441,14 +491,14 @@ static void speed_loop_task(void *pvParameters)
                 }
             }
 
-            /* 目标变更时重置 PID, 清除历史误差, 避免输出突变 */
-            pid_inc_reset(&left_pid);
-            pid_inc_reset(&right_pid);
-            status.left_pwm  = 0;
-            status.right_pwm = 0;
-
-            /* 目标为 0 时直接停止电机 (滑行停止, 非刹车) */
-            if (new_target.left_rpm == 0 && new_target.right_rpm == 0) {
+            /* 仅目标为 0 时立即停止并复位；普通换档/反向交给斜坡过渡，避免输出突变 */
+            if (left_cmd_target_rpm == 0 && right_cmd_target_rpm == 0) {
+                left_setpoint_rpm = 0;
+                right_setpoint_rpm = 0;
+                pid_inc_reset(&left_pid);
+                pid_inc_reset(&right_pid);
+                status.left_pwm  = 0;
+                status.right_pwm = 0;
                 tb6612_stop();
             }
         }
@@ -489,40 +539,74 @@ static void speed_loop_task(void *pvParameters)
             right_delta_sum = 0;
             speed_sample_count = 0;
             speed_updated = true;  /* 标记需执行 PID 计算 */
+
+            /* 串口调参参数变更：只在 50ms 控制点应用，避免中途改参数造成不一致 */
+            if (pid_cfg_seq_seen != g_pid_cfg_seq) {
+                pid_inc_set_gain(&left_pid, g_pid_kp_milli, g_pid_ki_milli, g_pid_kd_milli);
+                pid_inc_set_gain(&right_pid, g_pid_kp_milli, g_pid_ki_milli, g_pid_kd_milli);
+                pid_inc_set_output_limit(&left_pid, g_pid_out_min, g_pid_out_max);
+                pid_inc_set_output_limit(&right_pid, g_pid_out_min, g_pid_out_max);
+                pid_cfg_seq_seen = g_pid_cfg_seq;
+            }
+
+            /* 速度斜坡：PID 使用内部 setpoint，而不是直接吃最终目标阶跃 */
+            left_setpoint_rpm = speed_ramp_step(left_setpoint_rpm,
+                                                left_cmd_target_rpm,
+                                                SPEED_RAMP_STEP_RPM);
+            right_setpoint_rpm = speed_ramp_step(right_setpoint_rpm,
+                                                 right_cmd_target_rpm,
+                                                 SPEED_RAMP_STEP_RPM);
         }
 
         /* ── 第 4 步: 更新状态快照 ── */
         status.seq++;                                        /* 消息序号递增 */
         status.t_ms       = (uint32_t)xTaskGetTickCount();   /* 系统滴答 (调试) */
+        status.left_setpoint_rpm = left_setpoint_rpm;
+        status.right_setpoint_rpm = right_setpoint_rpm;
         status.left_rpm   = left_rpm10_filt / 10;            /* rpm10 → RPM */
         status.right_rpm  = right_rpm10_filt / 10;
 
         /* ── 第 5 步: PID 计算并输出电机 PWM ── */
-        if (status.left_target_rpm == 0 && status.right_target_rpm == 0) {
-            /* 目标为零: 停止电机 (滑行) */
-            tb6612_stop();
-            status.left_pwm  = 0;
+        if (!g_control_enable || g_control_estop) {
+            /* STOP/ESTOP: 立即停机并清除闭环历史 */
+            left_cmd_target_rpm = 0;
+            right_cmd_target_rpm = 0;
+            left_setpoint_rpm = 0;
+            right_setpoint_rpm = 0;
+            status.left_target_rpm = 0;
+            status.right_target_rpm = 0;
+            status.left_setpoint_rpm = 0;
+            status.right_setpoint_rpm = 0;
+            status.left_pwm = 0;
             status.right_pwm = 0;
+            pid_inc_reset(&left_pid);
+            pid_inc_reset(&right_pid);
+            tb6612_stop();
         } else if (speed_updated) {
-            /* 目标非零且速度已更新: 执行增量式 PID 计算
-             * pid_inc_compute() 内部:
-             *   1) 计算误差 e = target - measured
-             *   2) 增量公式: Δu = Kp*(e-e1) + Ki*e + Kd*(e-2e1+e2)
-             *   3) 累加并限幅: u = clamp(u + Δu, ±50)
-             *   4) 保存历史误差: e2 = e1, e1 = e */
+            /* 速度已更新: 使用斜坡后 setpoint 执行增量式 PID 计算 */
             status.left_pwm  = pid_inc_compute(&left_pid,
-                status.left_target_rpm, status.left_rpm);
+                status.left_setpoint_rpm, status.left_rpm);
             status.right_pwm = pid_inc_compute(&right_pid,
-                status.right_target_rpm, status.right_rpm);
+                status.right_setpoint_rpm, status.right_rpm);
 
-            /* ── 电机输出 (实测通道映射反转) ──
-             * TB6612 物理接线:
-             *   电机 A (AO1/AO2) → 物理右轮
-             *   电机 B (BO1/BO2) → 物理左轮
-             * 因此 tb6612_set_speed(参数1=物理右轮, 参数2=物理左轮)
-             * 这里传入 right_pwm 到第 1 参数, left_pwm 到第 2 参数 */
-            tb6612_set_speed((int16_t)status.right_pwm,
-                             (int16_t)status.left_pwm);
+            if (status.left_target_rpm == 0 && status.right_target_rpm == 0 &&
+                status.left_setpoint_rpm == 0 && status.right_setpoint_rpm == 0) {
+                /* 目标为零且斜坡已归零: 滑行停止 */
+                tb6612_stop();
+                status.left_pwm  = 0;
+                status.right_pwm = 0;
+                pid_inc_reset(&left_pid);
+                pid_inc_reset(&right_pid);
+            } else {
+                /* ── 电机输出 (实测通道映射反转) ──
+                 * TB6612 物理接线:
+                 *   电机 A (AO1/AO2) → 物理右轮
+                 *   电机 B (BO1/BO2) → 物理左轮
+                 * 因此 tb6612_set_speed(参数1=物理右轮, 参数2=物理左轮)
+                 * 这里传入 right_pwm 到第 1 参数, left_pwm 到第 2 参数 */
+                tb6612_set_speed((int16_t)status.right_pwm,
+                                 (int16_t)status.left_pwm);
+            }
         }
         /* 注意: 如果 speed_updated == false (不足 5 次采样),
          * 则跳过 PID 计算, 维持当前 PWM 输出不变 */
@@ -602,18 +686,161 @@ static void oled_task(void *pvParameters)
 
 
 
-/*debug任务，用于调试时打印信息到串口，实际使用中可以注释掉*/
+/*debug任务：串口遥测 + 在线 PID 调参，实际使用中可以注释掉*/
 static void debug_print_task(void *pvParameters)
 {
+    (void)pvParameters;
+
     speed_status_msg_t status;
+    char line[64];
+    uint32_t line_len = 0;
+    uint32_t tel_div = 0;
+
+    uart0_sendStr("PID debug ready. HELP for commands.\r\n");
 
     for (;;) {
-        if (xQueuePeek(g_status_queue, &status, 0) == pdPASS) {
-            // printf("%d,%d\r\n", status.left_rpm, status.right_rpm);
-            char buf[32];
-            snprintf(buf, sizeof(buf), "%d,%d\r\n", status.left_rpm, status.right_rpm);
-            uart0_sendStr(buf);
+        uint8_t byte;
+
+        /* ── 1) 非阻塞接收并解析串口命令 ──
+         * 推荐命令:
+         *   SPD <rpm> 或 SPD <left> <right>
+         *   PIDM <kp> <ki> <kd>     // 千倍整数，如 80 30 0
+         *   OUT <limit> 或 OUT <min> <max>
+         *   TEL 0/1, STOP, ESTOP, CLR, START, HELP
+         */
+        while (uart0_readByteNonBlock(&byte)) {
+            if (byte == '\r' || byte == '\n') {
+                if (line_len > 0U) {
+                    char *cmd = line;
+                    char *arg;
+                    char tx[160];
+
+                    line[line_len] = '\0';
+                    line_len = 0;
+
+                    while (*cmd == ' ') {
+                        cmd++;
+                    }
+                    arg = strchr(cmd, ' ');
+                    if (arg != NULL) {
+                        *arg++ = '\0';
+                        while (*arg == ' ') {
+                            arg++;
+                        }
+                    }
+
+                    if (strcmp(cmd, "HELP") == 0 || strcmp(cmd, "?") == 0) {
+                        uart0_sendStr("CMD: SPD rpm|l r; PIDM kp ki kd; OUT lim|min max; TEL 0/1; STOP; ESTOP; CLR; START\r\n");
+                    } else if (strcmp(cmd, "SPD") == 0 && arg != NULL) {
+                        char *endp;
+                        long left = strtol(arg, &endp, 10);
+                        long right = left;
+                        while (*endp == ' ') {
+                            endp++;
+                        }
+                        if (*endp != '\0') {
+                            right = strtol(endp, NULL, 10);
+                        }
+                        if (!g_control_estop) {
+                            g_control_enable = true;
+                            (void)app_tasks_set_wheel_speed_target((int32_t)left, (int32_t)right);
+                            snprintf(tx, sizeof(tx), "ACK SPD l=%ld r=%ld\r\n", left, right);
+                        } else {
+                            snprintf(tx, sizeof(tx), "ERR ESTOP latched, send CLR first\r\n");
+                        }
+                        uart0_sendStr(tx);
+                    } else if (strcmp(cmd, "PIDM") == 0 && arg != NULL) {
+                        char *p = arg;
+                        long kp = strtol(p, &p, 10);
+                        long ki = strtol(p, &p, 10);
+                        long kd = strtol(p, &p, 10);
+                        g_pid_kp_milli = (int32_t)kp;
+                        g_pid_ki_milli = (int32_t)ki;
+                        g_pid_kd_milli = (int32_t)kd;
+                        g_pid_cfg_seq++;
+                        snprintf(tx, sizeof(tx), "ACK PIDM kp=%ld ki=%ld kd=%ld\r\n", kp, ki, kd);
+                        uart0_sendStr(tx);
+                    } else if (strcmp(cmd, "OUT") == 0 && arg != NULL) {
+                        char *p = arg;
+                        long min_or_lim = strtol(p, &p, 10);
+                        long max = 0;
+                        while (*p == ' ') {
+                            p++;
+                        }
+                        if (*p == '\0') {
+                            if (min_or_lim < 0) {
+                                min_or_lim = -min_or_lim;
+                            }
+                            g_pid_out_min = (int32_t)(-min_or_lim);
+                            g_pid_out_max = (int32_t)min_or_lim;
+                        } else {
+                            max = strtol(p, NULL, 10);
+                            g_pid_out_min = (int32_t)min_or_lim;
+                            g_pid_out_max = (int32_t)max;
+                        }
+                        g_pid_cfg_seq++;
+                        snprintf(tx, sizeof(tx), "ACK OUT min=%ld max=%ld\r\n",
+                                 (long)g_pid_out_min, (long)g_pid_out_max);
+                        uart0_sendStr(tx);
+                    } else if (strcmp(cmd, "TEL") == 0 && arg != NULL) {
+                        g_debug_tel_enable = (strtol(arg, NULL, 10) != 0);
+                        snprintf(tx, sizeof(tx), "ACK TEL %d\r\n", g_debug_tel_enable ? 1 : 0);
+                        uart0_sendStr(tx);
+                    } else if (strcmp(cmd, "STOP") == 0) {
+                        (void)app_tasks_set_wheel_speed_target(0, 0);
+                        g_control_enable = false;
+                        uart0_sendStr("ACK STOP\r\n");
+                    } else if (strcmp(cmd, "ESTOP") == 0) {
+                        (void)app_tasks_set_wheel_speed_target(0, 0);
+                        g_control_estop = true;
+                        g_control_enable = false;
+                        uart0_sendStr("ACK ESTOP\r\n");
+                    } else if (strcmp(cmd, "CLR") == 0 || strcmp(cmd, "START") == 0) {
+                        (void)app_tasks_set_wheel_speed_target(0, 0);
+                        g_control_estop = false;
+                        g_control_enable = true;
+                        uart0_sendStr("ACK CLR\r\n");
+                    } else {
+                        uart0_sendStr("ERR unknown cmd, HELP for list\r\n");
+                    }
+                }
+            } else if (line_len < (sizeof(line) - 1U)) {
+                line[line_len++] = (char)byte;
+            } else {
+                line_len = 0;
+                uart0_sendStr("ERR line too long\r\n");
+            }
         }
+
+        /* ── 2) 低优先级遥测输出 ──
+         * MCU 时间戳 + 目标 + 斜坡 setpoint + 实测 + PWM + 当前 PID 参数。
+         * 控制周期 50ms，默认每 100ms 打印一次，减小 UART 阻塞对系统的影响。
+         */
+        if (g_debug_tel_enable && xQueuePeek(g_status_queue, &status, 0) == pdPASS) {
+            tel_div++;
+            if (tel_div >= 2U) {
+                char buf[256];
+                tel_div = 0;
+                snprintf(buf, sizeof(buf),
+                         "TEL seq=%lu t=%lu estop=%d en=%d tgt=%ld l=%ld r=%ld lp=%ld rp=%ld lsp=%ld rsp=%ld kp=%ld ki=%ld kd=%ld\r\n",
+                         (unsigned long)status.seq,
+                         (unsigned long)status.t_ms,
+                         g_control_estop ? 1 : 0,
+                         g_control_enable ? 1 : 0,
+                         (long)status.left_target_rpm,
+                         (long)status.left_rpm,
+                         (long)status.right_rpm,
+                         (long)status.left_pwm,
+                         (long)status.right_pwm,
+                         (long)status.left_setpoint_rpm,
+                         (long)status.right_setpoint_rpm,
+                         (long)g_pid_kp_milli,
+                         (long)g_pid_ki_milli,
+                         (long)g_pid_kd_milli);
+                uart0_sendStr(buf);
+            }
+        }
+
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
@@ -675,7 +902,7 @@ void app_tasks_start(void)
     xTaskCreate(oled_task,       "OLED",     512, NULL, 1, NULL);
 
     /* debug任务: 用于调试时打印信息到串口 */
-    xTaskCreate(debug_print_task, "DEBUG",    256, NULL, 1, NULL);
+    xTaskCreate(debug_print_task, "DEBUG",    512, NULL, 1, NULL);
 
     /* ── 启动 FreeRTOS 调度器 ──
      * 此后 CPU 控制权交给调度器, 本函数不再返回
