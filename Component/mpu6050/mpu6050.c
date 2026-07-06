@@ -87,6 +87,15 @@ static int g_mpu6050_ready = 0;
 /** @brief DMP 默认输出频率 (Hz) */
 #define DEFAULT_MPU_HZ  (50)
 
+/**
+ * @brief 上电初始化时使用 Flash 缓存的静止零偏；缓存无效时才主动校准并写入 Flash
+ * @note  首次校准期间必须保持 MPU6050 静止；缓存地址位于主 Flash 最后 1KB
+ */
+#define MPU6050_BIAS_FLASH_CACHE        (1)
+#define MPU6050_BIAS_CACHE_ADDR         (0x0001FC00UL)
+#define MPU6050_BIAS_CACHE_MAGIC        (0x4D505542UL)  /* "MPUB" */
+#define MPU6050_BIAS_CACHE_VERSION      (1UL)
+
 /** @brief DMP 固件存储位置 (Flash) */
 #define FLASH_SIZE      (512)
 #define FLASH_MEM_START ((void*)0x1800)
@@ -141,6 +150,93 @@ float pitch, roll, yaw;
 static signed char gyro_orientation[9] = {-1, 0, 0,
                                            0,-1, 0,
                                            0, 0, 1};
+
+#if MPU6050_BIAS_FLASH_CACHE
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    int32_t  gyro_bias[3];
+    int32_t  accel_bias[3];
+    uint32_t reserved[7];
+    uint32_t crc;
+} mpu6050_bias_cache_t;
+
+static uint32_t mpu6050_bias_cache_crc(const mpu6050_bias_cache_t *cache)
+{
+    const uint8_t *data = (const uint8_t *)cache;
+    uint32_t crc = 2166136261UL;
+    uint32_t len = sizeof(mpu6050_bias_cache_t) - sizeof(cache->crc);
+
+    for (uint32_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        crc *= 16777619UL;
+    }
+
+    return crc;
+}
+
+static bool mpu6050_bias_cache_load(long *gyro_bias, long *accel_bias)
+{
+    const mpu6050_bias_cache_t *cache =
+        (const mpu6050_bias_cache_t *)MPU6050_BIAS_CACHE_ADDR;
+
+    if ((cache->magic != MPU6050_BIAS_CACHE_MAGIC) ||
+        (cache->version != MPU6050_BIAS_CACHE_VERSION) ||
+        (cache->crc != mpu6050_bias_cache_crc(cache))) {
+        return false;
+    }
+
+    for (uint8_t i = 0; i < 3U; i++) {
+        gyro_bias[i] = (long)cache->gyro_bias[i];
+        accel_bias[i] = (long)cache->accel_bias[i];
+    }
+
+    return true;
+}
+
+static bool mpu6050_bias_cache_save(const long *gyro_bias, const long *accel_bias)
+{
+    mpu6050_bias_cache_t cache = {0};
+    const uint32_t *words = (const uint32_t *)&cache;
+    bool ok = true;
+
+    cache.magic = MPU6050_BIAS_CACHE_MAGIC;
+    cache.version = MPU6050_BIAS_CACHE_VERSION;
+    for (uint8_t i = 0; i < 3U; i++) {
+        cache.gyro_bias[i] = (int32_t)gyro_bias[i];
+        cache.accel_bias[i] = (int32_t)accel_bias[i];
+    }
+    cache.crc = mpu6050_bias_cache_crc(&cache);
+
+    __disable_irq();
+
+    DL_FlashCTL_executeClearStatus(FLASHCTL);
+    DL_FlashCTL_unprotectSector(FLASHCTL, MPU6050_BIAS_CACHE_ADDR,
+        DL_FLASHCTL_REGION_SELECT_MAIN);
+    if (DL_FlashCTL_eraseMemoryFromRAM(FLASHCTL, MPU6050_BIAS_CACHE_ADDR,
+            DL_FLASHCTL_COMMAND_SIZE_SECTOR) != DL_FLASHCTL_COMMAND_STATUS_PASSED) {
+        ok = false;
+    }
+
+    for (uint32_t i = 0U; ok && (i < (sizeof(cache) / sizeof(uint32_t))); i += 2U) {
+        DL_FlashCTL_executeClearStatus(FLASHCTL);
+        DL_FlashCTL_unprotectSector(FLASHCTL, MPU6050_BIAS_CACHE_ADDR,
+            DL_FLASHCTL_REGION_SELECT_MAIN);
+        if (DL_FlashCTL_programMemoryFromRAM64WithECCGenerated(FLASHCTL,
+                MPU6050_BIAS_CACHE_ADDR + (i * sizeof(uint32_t)),
+                (uint32_t *)&words[i]) != DL_FLASHCTL_COMMAND_STATUS_PASSED) {
+            ok = false;
+        }
+    }
+
+    DL_FlashCTL_protectSector(FLASHCTL, MPU6050_BIAS_CACHE_ADDR,
+        DL_FLASHCTL_REGION_SELECT_MAIN);
+
+    __enable_irq();
+
+    return ok;
+}
+#endif
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  DMP 回调函数 (当前为空实现)
@@ -252,6 +348,11 @@ int MPU6050_Init(void)
     int result;
     unsigned char accel_fsr;
     unsigned short gyro_rate, gyro_fsr;
+#if MPU6050_BIAS_FLASH_CACHE
+    long gyro_bias[3] = {0};
+    long accel_bias[3] = {0};
+    bool bias_ready = false;
+#endif
 
     g_mpu6050_ready = 0;
 
@@ -286,6 +387,21 @@ int MPU6050_Init(void)
     hal.sensors  = ACCEL_ON | GYRO_ON;  /* 陀螺 + 加计 */
     hal.report   = PRINT_QUAT;          /* 请求四元数输出 */
 
+#if MPU6050_BIAS_FLASH_CACHE
+    /* ── Step 5.6: 读取/生成静止零偏 ──
+     * 若 Flash 已保存有效 bias，则直接加载，跳过耗时静止校准。
+     * 若 Flash 无效，则执行一次 mpu_run_self_test() 获取 q16 bias 并写入缓存。
+     * 首次校准期间 MPU6050 必须保持静止，最好水平放置。 */
+    bias_ready = mpu6050_bias_cache_load(gyro_bias, accel_bias);
+    if (!bias_ready) {
+        int self_test_result = mpu_run_self_test(gyro_bias, accel_bias);
+        if ((self_test_result & 0x03) == 0x03) {
+            bias_ready = true;
+            (void)mpu6050_bias_cache_save(gyro_bias, accel_bias);
+        }
+    }
+#endif
+
     /* ── Step 6-11: DMP 设置 ──
      * DMP 固件来自 inv_mpu_dmp_motion_driver.h, 被烧录到 MPU6050 内部 RAM
      * DMP_FEATURE_6X_LP_QUAT: 6 轴低功耗四元数 (200Hz 内部推估)
@@ -302,9 +418,27 @@ int MPU6050_Init(void)
 
     hal.dmp_features = DMP_FEATURE_6X_LP_QUAT | DMP_FEATURE_TAP |
         DMP_FEATURE_ANDROID_ORIENT | DMP_FEATURE_SEND_RAW_ACCEL |
-        DMP_FEATURE_SEND_CAL_GYRO | DMP_FEATURE_GYRO_CAL;
+        DMP_FEATURE_SEND_CAL_GYRO;
+
+#if MPU6050_BIAS_FLASH_CACHE
+    if (!bias_ready) {
+        /* 缓存无效且主动校准失败时，保留 DMP 8 秒静止自动校准作为兜底 */
+        hal.dmp_features |= DMP_FEATURE_GYRO_CAL;
+    }
+#else
+    hal.dmp_features |= DMP_FEATURE_GYRO_CAL;
+#endif
 
     result += dmp_enable_feature(hal.dmp_features);
+
+#if MPU6050_BIAS_FLASH_CACHE
+    if (bias_ready) {
+        /* 将缓存/主动校准得到的 q16 bias 写入 DMP，缩短上电收敛时间 */
+        result += dmp_set_gyro_bias(gyro_bias);
+        result += dmp_set_accel_bias(accel_bias);
+    }
+#endif
+
     result += dmp_set_fifo_rate(DEFAULT_MPU_HZ);  /* FIFO 输出速率 = 50Hz */
     result += mpu_set_dmp_state(1);               /* 启动 DMP */
 
