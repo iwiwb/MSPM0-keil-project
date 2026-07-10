@@ -7,6 +7,7 @@
  *          单位约定：RPM 为整数，内部滤波用 RPM×10 保留精度；PWM 为整数。
  */
 #include "control/speed_loop_core.h"
+#include "common/util.h"
 #include <stddef.h>
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -24,12 +25,6 @@
 #define SPEED_START_FF_MIN_SETPOINT_RPM  4     /* 低于该设定点不启用前馈 */
 #define SPEED_START_FF_FULL_SETPOINT_RPM 24    /* 该设定点以内前馈按比例衰减 */
 #define SPEED_START_FF_MIN_PWM           12    /* 前馈最小 PWM */
-
-/* 取绝对值。 */
-static int32_t abs_i32(int32_t value)
-{
-    return (value < 0) ? -value : value;
-}
 
 /* 编码器增量转 RPM×10：rpm10 = delta*600000 / (counts_per_rev*period_ms)。
  * 600000 = 60s/min × 1000ms/s × 10；用 int64_t 防溢出。 */
@@ -85,11 +80,11 @@ static int32_t apply_start_feedforward(int32_t pwm,
         ff_pwm = -ff_pwm;
     }
 
-    int32_t abs_setpoint = abs_i32(setpoint_rpm);
+    int32_t abs_setpoint = util_abs_i32(setpoint_rpm);
     if (!enable || ff_pwm == 0 || setpoint_rpm == 0 ||
         abs_setpoint > SPEED_START_FF_SETPOINT_RPM ||
         abs_setpoint < SPEED_START_FF_MIN_SETPOINT_RPM ||
-        abs_i32(setpoint_rpm - measured_rpm) <= SPEED_START_FF_ERR_RPM) {
+        util_abs_i32(setpoint_rpm - measured_rpm) <= SPEED_START_FF_ERR_RPM) {
         return pwm;
     }
 
@@ -105,7 +100,7 @@ static int32_t apply_start_feedforward(int32_t pwm,
     if (pwm != 0 && ((pwm > 0 && sign < 0) || (pwm < 0 && sign > 0))) {
         return pwm;
     }
-    if (abs_i32(pwm) >= ff_pwm) {
+    if (util_abs_i32(pwm) >= ff_pwm) {
         return pwm;
     }
     return (sign > 0) ? ff_pwm : -ff_pwm;
