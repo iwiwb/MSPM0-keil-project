@@ -8,11 +8,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/** @brief yaw 角闭环目标结构体，角度单位为 0.1°。 */
-typedef struct {
-    int32_t base_speed_rpm;   /**< 基准速度 (RPM)，正前进/负后退 */
-    int32_t target_yaw_deg10; /**< 期望 yaw 角 ×10，例如 45° = 450 */
-} app_yaw_target_t;
+
 
 /** @brief 对外姿态快照；角度单位均为 0.1°。 */
 typedef struct {
