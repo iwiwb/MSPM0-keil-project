@@ -29,4 +29,4 @@ __pycache__/
 # Windows 保留设备名（防止误生成）
 nul
 con
-prn
+prnkeil/build_log.txt
