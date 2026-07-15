@@ -25,6 +25,8 @@ typedef struct {
     int32_t left_target_rpm;  /**< 左轮目标速度 (RPM) */
     int32_t right_target_rpm; /**< 右轮目标速度 (RPM) */
     bool stopped;             /**< true=目标、斜坡和输出均已停稳 */
+    int32_t left_count;       /**< 左轮累计脉冲（自 encoder_reset 以来） */
+    int32_t right_count;      /**< 右轮累计脉冲（自 encoder_reset 以来） */
 } speed_service_state_t;
 
 /** 初始化速度环：创建队列、初始化核心与编码器，发布初始快照。成功返回 true。 */

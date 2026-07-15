@@ -589,6 +589,16 @@
               <FileType>5</FileType>
               <FilePath>../Component/control/speed_loop_core.h</FilePath>
             </File>
+            <File>
+              <FileName>distance_control.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Component/control/distance_control.c</FilePath>
+            </File>
+            <File>
+              <FileName>distance_control.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../Component/control/distance_control.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>

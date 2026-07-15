@@ -28,8 +28,12 @@ static QueueHandle_t g_speed_state_queue = NULL;   /* 状态队列（长度 1，
 static speed_loop_core_t g_speed_core;             /* 速度环纯算法核心 */
 static bool g_low_speed_ff_enable = false;         /* 当前是否启用低速前馈 */
 
-/* 从速度环核心取当前输出并发布状态快照到队列。 */
-static void speed_service_publish_snapshot(void)
+/* 从速度环核心取当前输出并发布状态快照到队列。
+ * left_count/right_count 为编码器累计脉冲，由 step_10ms 传入；
+ * 这样上层（距离控制）只读快照即可获得累计计数，无需直接访问编码器，
+ * 避免与速度环的 encoder_get_data() 产生竞态。 */
+static void speed_service_publish_snapshot(int32_t left_count,
+                                           int32_t right_count)
 {
     speed_loop_core_output_t output = {0};
     speed_loop_core_get_output(&g_speed_core, &output);
@@ -40,6 +44,8 @@ static void speed_service_publish_snapshot(void)
     state.left_target_rpm = output.left_target_rpm;
     state.right_target_rpm = output.right_target_rpm;
     state.stopped = output.stopped;
+    state.left_count = left_count;
+    state.right_count = right_count;
     (void)xQueueOverwrite(g_speed_state_queue, &state);
 }
 
@@ -59,7 +65,7 @@ bool speed_service_init(void)
     g_low_speed_ff_enable = false;
     speed_loop_core_init(&g_speed_core);
     encoder_reset();
-    speed_service_publish_snapshot();   /* 发布初始停稳快照 */
+    speed_service_publish_snapshot(0, 0);   /* 发布初始停稳快照 */
     return true;
 }
 
@@ -95,7 +101,10 @@ void speed_service_step_10ms(void)
                                        new_target.left_rpm,
                                        new_target.right_rpm)) {
             tb6612_brake();
-            speed_service_publish_snapshot();
+            /* 制动路径下尚未读编码器，沿用上次的累计计数。 */
+            speed_service_state_t prev = {0};
+            (void)speed_service_get_state(&prev);
+            speed_service_publish_snapshot(prev.left_count, prev.right_count);
         }
     }
 
@@ -119,7 +128,8 @@ void speed_service_step_10ms(void)
         }
     }
 
-    speed_service_publish_snapshot();
+    /* 发布快照，携带编码器累计计数供距离控制使用。 */
+    speed_service_publish_snapshot(encoder.left_count, encoder.right_count);
 }
 
 bool speed_service_get_state(speed_service_state_t *out)
