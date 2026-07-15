@@ -23,7 +23,7 @@
 #include "led/led.h"
 #include "led/key.h"
 #include "oled/oled.h"
-#include "mpu6050/mpu6050.h"
+#include "icm20602/icm20602.h"
 #include "service/attitude_service.h"
 #include "common/util.h"
 #include <stdint.h>
@@ -32,7 +32,7 @@
 /* ═══════════════════════════════════════════════════════════════════════════
  *  任务句柄：只保存需要被 ISR 通知的任务，其余任务句柄不保留。
  * ═══════════════════════════════════════════════════════════════════════════ */
-static TaskHandle_t g_attitude_task_handle = NULL;   /* MPU6050 INT 数据就绪通知 */
+static TaskHandle_t g_attitude_task_handle = NULL;   /* 姿态任务句柄 (轮询驱动, 保留 ISR 通知框架) */
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  对外状态快照 API：只读 getter，不暴露 PID/PWM/队列等内部状态。
@@ -61,15 +61,17 @@ static void led_task(void *pvParameters)
     }
 }
 
-/* 姿态任务：MPU6050 INT 通知驱动，DMP 读取后送入稳定检测。
- * 复位后等待 pitch/roll/yaw 在稳定窗口内满足阈值才发布姿态，约需 20s。 */
+/* 姿态任务：ICM20602 10ms 定时轮询驱动，Mahony 解算后送入稳定检测。
+ * 当前未接 INT 脚，采用 vTaskDelay(10ms) 轮询; 保留 ISR 通知框架，
+ * 接上 INT 后通知会额外唤醒任务 (不冲突)。
+ * 复位后等待 pitch/roll/yaw 在稳定窗口内满足阈值才发布姿态。 */
 static void attitude_task(void *pvParameters)
 {
     (void)pvParameters;
 
-    /* 延迟 200ms 等外设稳定后再初始化 MPU6050。 */
+    /* 延迟 200ms 等外设稳定后再初始化 ICM20602。 */
     vTaskDelay(pdMS_TO_TICKS(200));
-    if (MPU6050_Init() != 0) {
+    if (icm20602_init() != 0) {
         /* 初始化失败：发布无效姿态后挂起，避免反复重试 I2C。 */
         attitude_service_publish_invalid();
         for (;;) {
@@ -80,13 +82,13 @@ static void attitude_task(void *pvParameters)
     attitude_service_reset();
     (void)ulTaskNotifyTake(pdTRUE, 0);   /* 清除启动期间残留通知 */
     for (;;) {
-        /* 阻塞等待 PB4 中断发出的数据就绪通知。 */
-        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        mpu_attitude_t att;
-        if (Read_Quad(&att) == 0) {
-            /* att 为 Read_Quad 结构体输出，替代旧的全局变量。 */
+        /* 10ms 轮询读取 + Mahony 解算 (100Hz)。 */
+        icm_attitude_t att;
+        if (icm20602_get_attitude(&att) == 0) {
             attitude_service_process_sample(att.pitch, att.roll, att.yaw);
         }
+        /* 若 INT 已接线，此通知会提前唤醒; 否则 10ms 到期后继续。 */
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
     }
 }
 
@@ -126,13 +128,14 @@ static void oled_task(void *pvParameters)
 
         if (attitude_seen) {
             //显示三个姿态角
-            OLED_vsprint(0,0,16,"P:%4d",attitude.pitch_deg10);
-            OLED_vsprint(0,16,16,"R:%4d",attitude.roll_deg10);
-            OLED_vsprint(0,32,16,"Y:%4d",attitude.yaw_deg10);
+            OLED_vsprint(0,0,16,"P:%7.2f",attitude.pitch_deg10/10.0f);
+            OLED_vsprint(0,16,16,"R:%7.2f",attitude.roll_deg10/10.0f);
+            OLED_vsprint(0,32,16,"Y:%7.2f",attitude.yaw_deg10/10.0f);
         }
 
         else {
             OLED_vsprint(0, 0, 16, "mpu init...");
+            clear_count = 99;   /* 强制清屏，避免残影 */
         }
 
         OLED_Refresh();
@@ -173,8 +176,8 @@ void GROUP1_IRQHandler(void)
     //     encoder_right_irq_handler();
     // }
 
-    if (MPU6050_IntIsPending()) {
-        MPU6050_IntClear();
+    if (icm20602_int_is_pending()) {
+        icm20602_int_clear();
         if (g_attitude_task_handle != NULL) {
             vTaskNotifyGiveFromISR(g_attitude_task_handle,
                                    &xHigherPriorityTaskWoken);
