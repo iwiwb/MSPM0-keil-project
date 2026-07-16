@@ -29,6 +29,9 @@
 #include "common/util.h"
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdio.h>
+#include "UART/uart0.h"
+#include <stdio.h>
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  任务句柄：只保存需要被 ISR 通知的任务，其余任务句柄不保留。
@@ -70,6 +73,7 @@ static void led_task(void *pvParameters)
 static void attitude_task(void *pvParameters)
 {
     (void)pvParameters;
+    char buf[64];
 
     /* 延迟 200ms 等外设稳定后再初始化 ICM20602。 */
     vTaskDelay(pdMS_TO_TICKS(200));
@@ -103,6 +107,9 @@ static void attitude_task(void *pvParameters)
             icm_attitude_t att;
             if (icm20602_async_finish(&att) == 0) {
                 attitude_service_process_sample(att.pitch, att.roll, att.yaw);
+                snprintf(buf, sizeof(buf), "%7.2f,%7.2f,%7.2f\n",
+                         att.pitch, att.roll, att.yaw);
+                uart0_sendStr(buf);
             }
         }
     }
@@ -225,10 +232,6 @@ void TIMER_0_INST_IRQHandler(void)
 
     switch (DL_TimerG_getPendingInterrupt(TIMER_0_INST)) {
     case DL_TIMER_IIDX_ZERO:
-        // if (g_yaw_loop_task_handle != NULL) {
-        //     vTaskNotifyGiveFromISR(g_yaw_loop_task_handle,
-        //                            &xHigherPriorityTaskWoken);
-        // }
         break;
     default:
         break;
