@@ -9,7 +9,7 @@
  *     - I2C 地址: 0x69 (MPU6050 为 0x68; SA0 接高)
  *     - WHO_AM_I: 0x12 (MPU6050 为 0x68)
  *     - 数据寄存器 0x3B..0x48 布局完全一致 (AccXYZ + Temp2B + GyroXYZ)
- *     - 量程寄存器位定义一致 (本驱动用 ±250°/s + ±2g)
+ *     - 量程寄存器位定义一致 (本驱动用 ±500°/s + ±2g)
  *   I2C 后端复用 mspm0_i2c_write/read (硬件 I2C0, PA0/PA1)。
  *
  *   ── 硬件连接 ──
@@ -19,11 +19,10 @@
  *   ── 解算原理 (Mahony 四元数互补滤波) ──
  *     1) 约 1kHz 异步读取 6 轴原始数据 (突发 14 字节)
  *     2) 加速度计归一化 → 重力参考方向叉积求姿态误差
- *     3) PI 补偿陀螺仪 → 四元数积分 → 归一化
- *     4) 四元数 → pitch/roll/yaw (°)
- *   动态 Kp/Ki: 检测到剧烈运动 (|a|>1.2g) 时增大增益, 加快收敛。
- *   yaw 无磁力计绝对参考；使用 ZRU 零速更新、窗口去抖和连续 offset
- *   补偿抑制静止漂移，同时保留运动期间的真实积分。
+ *     3) PI 补偿陀螺仪 → 四元数积分 → 得到 pitch/roll
+ *     4) yaw 独立积分零偏修正后的 Z 轴角速度，避免车辆线加速度耦合
+ *   yaw 无磁力计绝对参考；使用 ZRU 零速更新抑制静止漂移，运动期间
+ *   使用统一实测比例积分。该方案面向基本水平运动的两轮小车。
  */
 
 #include "ti_msp_dl_config.h"
@@ -144,9 +143,7 @@ static int32_t m_zru_sum_x = 0;        /* ZRU 静止原始三轴累计 */
 static int32_t m_zru_sum_y = 0;
 static int32_t m_zru_sum_z = 0;
 static uint16_t m_zru_count = 0;       /* ZRU 累计样本数 */
-static float m_yaw_offset = 0.0f;      /* 补偿静止时四元数 X/Y 修正对 yaw 的耦合 */
-static float m_held_yaw = 0.0f;
-static bool m_yaw_holding = false;
+static float m_direct_yaw_deg = 0.0f;  /* 水平车 yaw：仅积分零偏修正后的 Z 轴 */
 
 /** @brief 1kHz 默认积分步长；仅首次调用或时间戳异常时使用。 */
 #define MAHONY_DT_DEFAULT  0.001f
@@ -154,17 +151,15 @@ static bool m_yaw_holding = false;
 /** @brief 上次单调 cycle 时间戳；FreeRTOS tick + SysTick->VAL 组合。 */
 static uint32_t m_last_cycle_stamp = 0;
 
-/** @brief 陀螺量程换算系数: ±250°/s → (250/32768)*(π/180) ≈ 0.000133 */
-#define GYRO_SCALE_250       0.000133f
-
 /**
- * @brief Z 轴正负方向实测灵敏度校准
- * @note  水平连续三圈标定结果：
- *        负方向(顺时针) -1067.2°/目标-1080° → ×1.011994
- *        正方向(逆时针) +1073.16°/目标+1080° → ×1.006374
+ * @brief 陀螺量程与实车标定参数。
+ * @note  ±250°/s 模式实测峰值达到 32511 LSB，存在削顶；切换到 ±500°/s。
+ *        旧正负独立系数会把转动用时零偏混入方向比例，改为统一比例。
+ *        8轮长测（约2880°累计转动）物理零点误差验证在 ±2°内。
  */
-#define GYRO_SCALE_Z_NEG     (GYRO_SCALE_250 * 1.011994f)
-#define GYRO_SCALE_Z_POS     (GYRO_SCALE_250 * 1.006374f)
+#define GYRO_LSB_PER_DPS     65.5f
+#define GYRO_SCALE_RAD       ((1.0f / GYRO_LSB_PER_DPS) * 0.01745329252f)
+#define GYRO_SCALE_Z         (GYRO_SCALE_RAD * 1.004781f)
 
 /** @brief 加速度归一化系数: ±2g → 1/16384 g/LSB */
 #define ACC_SCALE_2G     (1.0f / 16384.0f)
@@ -198,7 +193,7 @@ static uint32_t m_last_cycle_stamp = 0;
  *   - 采样率 1kHz (SMPLRT_DIV=0)
  *   - 陀螺低通 92Hz (CONFIG=Band_92Hz)
  *   - 加速度低通 92Hz (ACCEL_CONFIG_2=Band_92Hz)
- *   - 陀螺 ±250°/s, 加速度 ±2g
+ *   - 陀螺 ±500°/s, 加速度 ±2g
  *   - FIFO 关闭
  *   - INT 引脚: 低有效 50us 脉冲 (INT_PIN_CFG=0x80), 兼容下降沿
  *   - Data_Ready 中断使能 (INT_ENABLE=0x01); 当前未接 INT, 仅配置寄存器
@@ -220,7 +215,7 @@ static void icm_register_init(void)
     /* DLPF: 1kHz 下用 92Hz (Band_92Hz), 滤波延迟小, 适合高速解算。
      * 旧 100Hz 用 5Hz; 1kHz 若仍用 5Hz 会严重滞后。 */
     icm_write_reg(ICM20602_CONFIG,         Band_92Hz);   /* 陀螺 DLPF 92Hz */
-    icm_write_reg(ICM20602_GYRO_CONFIG,    gyro_250);    /* ±250°/s */
+    icm_write_reg(ICM20602_GYRO_CONFIG,    gyro_500);    /* ±500°/s，避免原地旋转削顶 */
     icm_write_reg(ICM20602_ACCEL_CONFIG,   acc_2g);      /* ±2g */
     icm_write_reg(ICM20602_ACCEL_CONFIG_2, Band_92Hz);   /* 加速度 DLPF 92Hz */
     icm_write_reg(ICM20602_FIFO_EN,        0x00);         /* 关 FIFO */
@@ -296,6 +291,7 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
     int16_t acc_x, acc_y, acc_z;
     int16_t gyr_x, gyr_y, gyr_z;
     float ax, ay, az, gx, gy, gz;
+    float base_gz;
     float recipNorm;
     float qDot1, qDot2, qDot3, qDot4;
     float twoKp, twoKi;
@@ -338,16 +334,16 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
 
     /* ── 单位换算 ──
      * 加速度: LSB / 16384 → g (±2g 量程)
-     * 陀螺:   LSB × 0.000133 → rad/s (±250°/s, 已含 °→rad) */
+     * 陀螺:   LSB / 65.5 × π/180 → rad/s (±500°/s) */
     ax = (float)acc_x * ACC_SCALE_2G;
     ay = (float)acc_y * ACC_SCALE_2G;
     az = (float)acc_z * ACC_SCALE_2G;
-    /* 保留三轴零偏的小数部分；Z 轴使用正负方向独立标定比例。 */
+    /* 保留三轴零偏的小数部分；Z 轴使用正反方向统一比例。 */
     float corrected_gz_lsb = (float)gyr_z - gyro_zero_z;
-    gx = ((float)gyr_x - gyro_zero_x) * GYRO_SCALE_250;
-    gy = ((float)gyr_y - gyro_zero_y) * GYRO_SCALE_250;
-    gz = corrected_gz_lsb *
-         ((corrected_gz_lsb >= 0.0f) ? GYRO_SCALE_Z_POS : GYRO_SCALE_Z_NEG);
+    gx = ((float)gyr_x - gyro_zero_x) * GYRO_SCALE_RAD;
+    gy = ((float)gyr_y - gyro_zero_y) * GYRO_SCALE_RAD;
+    gz = corrected_gz_lsb * GYRO_SCALE_Z;
+    base_gz = gz;
 
     /* ── 动态 Kp/Ki: 剧烈运动 (|a|>1.2g) 时增大增益 ── */
     {
@@ -367,7 +363,7 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
     {
         const float ACC_MAG_THRESHOLD = 0.05f;
         const float ACC_DZ_THRESHOLD  = 0.03f;
-        const float GYRO_SPIKE_LSB    = 262.0f;    /* 2°/s */
+        const float GYRO_SPIKE_LSB    = 2.0f * GYRO_LSB_PER_DPS;
         const float QUIET_ENTER_DPS   = 0.10f;
         const float QUIET_EXIT_DPS    = 0.20f;
         const uint16_t QUIET_WINDOW   = 100;
@@ -406,7 +402,7 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
             m_quiet_sum_z += corrected_gz_lsb;
             m_quiet_count++;
             if (m_quiet_count >= QUIET_WINDOW) {
-                float inv = 1.0f / ((float)m_quiet_count * 131.0f);
+                float inv = 1.0f / ((float)m_quiet_count * GYRO_LSB_PER_DPS);
                 float mean_x = m_quiet_sum_x * inv;
                 float mean_y = m_quiet_sum_y * inv;
                 float mean_z = m_quiet_sum_z * inv;
@@ -462,6 +458,13 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
         }
     }
 
+    /* yaw 与 Mahony 四元数解耦：小车运动时只积分零偏修正后的 body-Z，
+     * ZRU 确认静止后停止积分。这样线加速度只影响 roll/pitch，不再改写 yaw。 */
+    if (!is_still) {
+        m_direct_yaw_deg = wrap_angle_deg(
+            m_direct_yaw_deg + base_gz * dt * 57.29578f);
+    }
+
     /* ── 加速度归一化 ── */
     recipNorm = 1.0f / sqrtf(ax * ax + ay * ay + az * az);
     if (isnan(recipNorm) || isinf(recipNorm) || recipNorm == 0.0f) {
@@ -501,8 +504,8 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
             m_integralFBy = 0.0f;
             m_integralFBz = 0.0f;
         }
-        /* 完整三轴反馈用于任意姿态下的重力对齐；静止 yaw 漂移由
-         * ZRU + held-yaw offset 抑制，而不是破坏 Mahony 误差向量。 */
+        /* 完整三轴反馈仅用于四元数重力对齐（roll/pitch）；
+         * 对外 yaw 已与该反馈解耦。 */
         gx += twoKp * halfex;
         gy += twoKp * halfey;
         gz += twoKp * halfez;
@@ -534,26 +537,11 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
     q_y *= recipNorm;
     q_z *= recipNorm;
 
-    /* ── 四元数 → 欧拉角 (Z-Y-X) ──
-     * 静止时保持 yaw 并同步更新 offset；恢复运动后连续、无跳变。 */
+    /* 四元数只负责 roll/pitch；yaw 使用独立 Z 轴积分。 */
     out->roll  = atan2f(2.0f * (q_w * q_x + q_y * q_z),
                         1.0f - 2.0f * (q_x * q_x + q_y * q_y)) * 57.29578f;
     out->pitch = asinf(2.0f * (q_w * q_y - q_z * q_x)) * 57.29578f;
-
-    float raw_yaw = atan2f(2.0f * (q_w * q_z + q_x * q_y),
-                           1.0f - 2.0f * (q_y * q_y + q_z * q_z)) * 57.29578f;
-    if (is_still) {
-        if (!m_yaw_holding) {
-            m_held_yaw = wrap_angle_deg(raw_yaw + m_yaw_offset);
-            m_yaw_holding = true;
-        }
-        /* 持续调整 offset，使退出静止时 raw+offset 与保持值连续。 */
-        m_yaw_offset = wrap_angle_deg(m_held_yaw - raw_yaw);
-        out->yaw = m_held_yaw;
-    } else {
-        m_yaw_holding = false;
-        out->yaw = wrap_angle_deg(raw_yaw + m_yaw_offset);
-    }
+    out->yaw = m_direct_yaw_deg;
 
     return 0;
 }
@@ -568,12 +556,12 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
  *
  * @note   流程:
  *         1) I2C 总线初始化 + 死锁恢复
- *         2) 寄存器配置 (采样率 1kHz, 量程 ±250°/s + ±2g)
+ *         2) 寄存器配置 (采样率 1kHz, 量程 ±500°/s + ±2g)
  *         3) WHO_AM_I 校验 (期望 0x12)
  *         4) 三轴陀螺软校准 (256×10ms ≈ 2.56s)
  *         5) 清 INT 状态残留, 标记就绪
  *
- *         初始化时间: ~1.2s (主要耗时在软校准采样)
+ *         初始化时间: 约2.9s（含复位等待和2.56s软校准）
  */
 int icm20602_init(void)
 {

@@ -335,7 +335,10 @@ void i2c0_irq_handler(void)
                 g_async_buf[g_async_rx_count++] = DL_I2C_receiveControllerData(I2C_0_INST);
             }
             I2C_0_INST->MASTER.MCTR = 0U;
-            g_async_status = I2C0_ASYNC_RX_COMPLETE;
+            /* 短读缓冲区可能混有上一帧旧字节，禁止送入姿态解算。 */
+            g_async_status = (g_async_rx_count == g_async_len)
+                ? I2C0_ASYNC_RX_COMPLETE
+                : I2C0_ASYNC_ERROR;
             break;
 
         case DL_I2C_IIDX_CONTROLLER_RXFIFO_TRIGGER:
