@@ -57,9 +57,14 @@ typedef struct {
 typedef struct {
     int32_t left_rpm;         /**< 左轮实测速度 (RPM) */
     int32_t right_rpm;        /**< 右轮实测速度 (RPM) */
-    int32_t left_target_rpm;  /**< 左轮目标速度 (RPM) */
-    int32_t right_target_rpm; /**< 右轮目标速度 (RPM) */
-    bool stopped;             /**< true=两轮已完全停稳（目标、设定点、PWM 均归零） */
+    int32_t left_target_rpm;   /**< 左轮最终目标 RPM */
+    int32_t right_target_rpm;  /**< 右轮最终目标 RPM */
+    int32_t left_setpoint_rpm; /**< 左轮斜坡后设定点 RPM */
+    int32_t right_setpoint_rpm;/**< 右轮斜坡后设定点 RPM */
+    int32_t left_pwm;          /**< 左轮最终 PWM */
+    int32_t right_pwm;         /**< 右轮最终 PWM */
+    bool low_speed_ff_enable;  /**< 速度层低速前馈请求 */
+    bool stopped;              /**< true=两轮已完全停稳（目标、设定点、PWM 均归零） */
 } app_wheel_speed_t;
 
 /**
@@ -70,11 +75,18 @@ typedef struct {
     int32_t base_speed_rpm;      /**< 当前基准速度 (RPM) */
     int32_t target_yaw_deg10;    /**< 当前目标偏航角 ×10 */
     int32_t current_yaw_deg10;   /**< 当前实际偏航角 ×10 */
-    int32_t error_yaw_deg10;     /**< 控制误差 ×10（目标 - 当前，已归一化） */
+    int32_t error_yaw_deg10;     /**< 最终目标误差 ×10（目标 - 当前） */
+    int32_t control_target_deg10;/**< 斜坡后的内部目标 ×10 */
+    int32_t control_error_deg10; /**< 实际参与 PID 的误差 ×10 */
+    int32_t derr_deg10;          /**< 控制误差变化量 ×10/50ms */
+    int32_t dynamic_limit_rpm;   /**< 本周期 yaw 动态限幅 RPM */
     int32_t turn_rpm;            /**< yaw 环输出的差速转向量 (RPM) */
     bool enabled;                /**< true=yaw 闭环已使能 */
+    bool estop_latched;          /**< true=调试急停已锁存 */
     bool settled;                /**< true=已进入到位保持区（误差 < 死区） */
     bool speed_ff_enable;        /**< true=请求速度环启用 yaw 专用低速前馈 */
+    bool approaching_close;      /**< true=本周期触发接近硬制动 */
+    bool static_boost_active;    /**< true=小误差恢复曲线接管输出 */
     bool attitude_valid;         /**< true=本控制周期姿态可用；false 时上层应安全停车 */
 } app_yaw_status_t;
 
@@ -106,10 +118,15 @@ bool app_tasks_set_wheel_speed_target(int32_t left_rpm, int32_t right_rpm);
  * @param  base_speed_rpm   基准前进速度 (RPM)，差速转向时作为中值
  * @param  target_yaw_deg10 目标偏航角 ×10（例：45°=450），自动归一化到 ±180°
  * @return true=目标已写入队列
- * @note   yaw 环内部 50ms 执行一次，目标斜坡 15°/s 平滑过渡。
+ * @note   yaw 环内部 50ms 执行一次，默认目标斜坡上限为 320°/s。
  *         调用后可用 wait_yaw_settled() 等待到位完成。
  */
 bool app_tasks_set_yaw_target(int32_t base_speed_rpm, int32_t target_yaw_deg10);
+
+/** @brief 调试急停：锁存停止；CLR 仅解锁并保持停车。 */
+void app_tasks_estop(void);
+void app_tasks_clear_estop(void);
+void app_tasks_stop_yaw(void);
 
 /**
  * @brief  等待 yaw 到位且两轮停止。

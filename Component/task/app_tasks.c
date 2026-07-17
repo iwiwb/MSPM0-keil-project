@@ -32,10 +32,12 @@
 #include "oled/oled.h"
 #include "icm20602/icm20602.h"
 #include "encoder/encoder.h"
+#include "tb6612/tb6612.h"
 #include "service/speed_service.h"
 #include "common/i2c_bus.h"     /* i2c0_irq_handler (I2C 异步读中断) */
 #include "service/attitude_service.h"
 #include "service/yaw_loop_service.h"
+#include "service/yaw_debug_service.h"
 #include "common/util.h"
 #include <stdint.h>
 #include <stdbool.h>
@@ -73,6 +75,27 @@ bool app_tasks_set_wheel_speed_target(int32_t left_rpm, int32_t right_rpm)
 bool app_tasks_set_yaw_target(int32_t base_speed_rpm, int32_t target_yaw_deg10)
 {
     return yaw_loop_service_set_target(base_speed_rpm, target_yaw_deg10);
+}
+
+void app_tasks_estop(void)
+{
+    yaw_loop_service_estop();
+    (void)speed_service_set_target(0, 0);
+    tb6612_brake();
+}
+
+void app_tasks_clear_estop(void)
+{
+    yaw_loop_service_clear_estop();
+    (void)speed_service_set_target(0, 0);
+    tb6612_brake();
+}
+
+void app_tasks_stop_yaw(void)
+{
+    yaw_loop_service_disable();
+    (void)speed_service_set_target(0, 0);
+    tb6612_brake();
 }
 
 /**
@@ -140,6 +163,11 @@ bool app_tasks_get_wheel_speed(app_wheel_speed_t *out)
     out->right_rpm = speed_state.right_rpm;
     out->left_target_rpm = speed_state.left_target_rpm;
     out->right_target_rpm = speed_state.right_target_rpm;
+    out->left_setpoint_rpm = speed_state.left_setpoint_rpm;
+    out->right_setpoint_rpm = speed_state.right_setpoint_rpm;
+    out->left_pwm = speed_state.left_pwm;
+    out->right_pwm = speed_state.right_pwm;
+    out->low_speed_ff_enable = speed_state.low_speed_ff_enable;
     out->stopped = speed_state.stopped;
     return true;
 }
@@ -479,7 +507,7 @@ void app_tasks_start(void)
         while (1) {}
     }
 
-    /* 创建全部 6 个 FreeRTOS 任务。
+    /* 创建控制/显示任务及调试分支 UART 命令与遥测任务。
      * 优先级：数值越大优先级越高。
      * 栈大小（字）：按实际调用栈占用预留余量，值由压力测试确定。 */
     xTaskCreate(led_task,        "LED",      128, NULL, 1, NULL);
@@ -491,6 +519,8 @@ void app_tasks_start(void)
                 &g_speed_loop_task_handle);
     xTaskCreate(yaw_key_task,    "YAW_KEY",  192, NULL, 2, NULL);
     xTaskCreate(oled_task,       "OLED",     512, NULL, 1, NULL);
+    xTaskCreate(yaw_debug_command_task, "YAW_CMD", 384, NULL, 2, NULL);
+    xTaskCreate(yaw_debug_telemetry_task, "YAW_TEL", 640, NULL, 1, NULL);
 
     vTaskStartScheduler();
     /* 调度器启动失败才会走到这里 */

@@ -39,7 +39,7 @@
 #define SPEED_RAMP_STEP_RPM              100   /* 目标斜坡步长：每 50ms 最多变化 100 RPM */
 
 /* 低速前馈参数（克服静摩擦） */
-#define SPEED_START_FF_PWM               30    /* 最大前馈 PWM 值 */
+#define SPEED_START_FF_PWM               16    /* yaw 低速启动前馈，实车平顺版 */
 #define SPEED_START_FF_SETPOINT_RPM      90    /* 设定点超过此值不启用前馈（高速时不需要） */
 #define SPEED_START_FF_ERR_RPM           2     /* 误差小于此值不启用前馈（已接近目标） */
 #define SPEED_START_FF_MIN_SETPOINT_RPM  4     /* 设定点低于此值不启用前馈（过小） */
@@ -143,9 +143,9 @@ static int32_t ramp_step(int32_t current, int32_t target)
 static int32_t apply_start_feedforward(int32_t pwm,
                                        int32_t setpoint_rpm,
                                        int32_t measured_rpm,
-                                       bool enable)
+                                       bool enable,
+                                       int32_t ff_pwm)
 {
-    int32_t ff_pwm = SPEED_START_FF_PWM;
     if (ff_pwm < 0) {
         ff_pwm = -ff_pwm;
     }
@@ -189,6 +189,7 @@ void speed_loop_core_init(speed_loop_core_t *ctx)
     /* 清零整个结构体，然后初始化 PID */
     speed_loop_core_t init = {0};
     *ctx = init;
+    ctx->start_ff_pwm = SPEED_START_FF_PWM;
     pid_init(&ctx->left_pid, &ctx->right_pid);
 }
 
@@ -221,6 +222,27 @@ bool speed_loop_core_set_target(speed_loop_core_t *ctx,
 }
 
 
+void speed_loop_core_set_start_ff_pwm(speed_loop_core_t *ctx, int32_t pwm)
+{
+    if (ctx == NULL) {
+        return;
+    }
+    if (pwm < 0) {
+        pwm = -pwm;
+    }
+    if (pwm > PID_OUTPUT_MAX) {
+        pwm = PID_OUTPUT_MAX;
+    }
+    ctx->start_ff_pwm = pwm;
+}
+
+
+int32_t speed_loop_core_get_start_ff_pwm(const speed_loop_core_t *ctx)
+{
+    return (ctx == NULL) ? 0 : ctx->start_ff_pwm;
+}
+
+
 void speed_loop_core_get_output(const speed_loop_core_t *ctx,
                                 speed_loop_core_output_t *out)
 {
@@ -232,6 +254,8 @@ void speed_loop_core_get_output(const speed_loop_core_t *ctx,
     out->right_rpm = ctx->right_rpm;
     out->left_target_rpm = ctx->left_target_rpm;
     out->right_target_rpm = ctx->right_target_rpm;
+    out->left_setpoint_rpm = ctx->left_setpoint_rpm;
+    out->right_setpoint_rpm = ctx->right_setpoint_rpm;
     out->left_pwm = ctx->left_pwm;
     out->right_pwm = ctx->right_pwm;
     out->stopped = speed_loop_core_is_stopped(ctx);
@@ -307,9 +331,11 @@ bool speed_loop_core_update(speed_loop_core_t *ctx,
 
     /* 7. 叠加低速启动前馈（克服静摩擦） */
     ctx->left_pwm = apply_start_feedforward(ctx->left_pwm,
-        ctx->left_setpoint_rpm, ctx->left_rpm, start_ff_enable);
+        ctx->left_setpoint_rpm, ctx->left_rpm, start_ff_enable,
+        ctx->start_ff_pwm);
     ctx->right_pwm = apply_start_feedforward(ctx->right_pwm,
-        ctx->right_setpoint_rpm, ctx->right_rpm, start_ff_enable);
+        ctx->right_setpoint_rpm, ctx->right_rpm, start_ff_enable,
+        ctx->start_ff_pwm);
 
     /* 8. 目标与设定点均归零时的额外安全处理：清 PWM 并复位 PID
      *    确保惯性滑行结束后完全停稳，防止积分残值导致意外微动 */

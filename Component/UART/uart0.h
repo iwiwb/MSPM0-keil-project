@@ -20,6 +20,7 @@
 #ifndef UART0_H
 #define UART0_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /**
@@ -34,6 +35,9 @@ void uart0_init(void);
  * @param  str  NULL 结尾的 ASCII 字符串
  */
 void uart0_sendStr(const char *str);
+
+/** @brief 从 RX 队列读取一个字节，timeout_ms=0 时非阻塞。 */
+bool uart0_read_byte(uint8_t *byte, uint32_t timeout_ms);
 
 /**
  * @brief  UART0 发送任务入口 (心跳 + 堆监控)

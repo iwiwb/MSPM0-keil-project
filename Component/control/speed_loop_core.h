@@ -71,6 +71,7 @@ typedef struct {
 
     int32_t left_pwm;            /**< 左轮 PWM 输出值 */
     int32_t right_pwm;           /**< 右轮 PWM 输出值 */
+    int32_t start_ff_pwm;        /**< 在线可调低速启动前馈 PWM */
 } speed_loop_core_t;
 
 /**
@@ -85,6 +86,8 @@ typedef struct {
     int32_t right_rpm;           /**< 右轮实测 RPM */
     int32_t left_target_rpm;     /**< 左轮目标 RPM */
     int32_t right_target_rpm;    /**< 右轮目标 RPM */
+    int32_t left_setpoint_rpm;   /**< 左轮斜坡后设定点 RPM */
+    int32_t right_setpoint_rpm;  /**< 右轮斜坡后设定点 RPM */
     int32_t left_pwm;            /**< 左轮 PWM 输出 */
     int32_t right_pwm;           /**< 右轮 PWM 输出 */
     bool stopped;                /**< true=已完全停稳（目标/设定点/PWM 均归零） */
@@ -109,6 +112,10 @@ void speed_loop_core_init(speed_loop_core_t *ctx);
 bool speed_loop_core_set_target(speed_loop_core_t *ctx,
                                 int32_t left_rpm,
                                 int32_t right_rpm);
+
+/** @brief 在线设置/读取低速启动前馈 PWM。 */
+void speed_loop_core_set_start_ff_pwm(speed_loop_core_t *ctx, int32_t pwm);
+int32_t speed_loop_core_get_start_ff_pwm(const speed_loop_core_t *ctx);
 
 /**
  * @brief  10ms 采样入口：累计编码器增量，满 50ms 窗口执行 PID 并输出 PWM。
