@@ -14,7 +14,7 @@ import serial
 from serial.tools import list_ports
 
 IMU_PREFIX = "IMU "
-MOTION_COMMANDS = {"YAW", "YAW10", "BASE"}
+MOTION_COMMANDS = {"YAW", "YAW10", "BASE", "WHEEL"}
 
 
 def parse_args() -> argparse.Namespace:
@@ -23,7 +23,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", help="串口，例如 COM6")
     parser.add_argument("--baud", type=int, default=115200)
     parser.add_argument("--duration", type=float, default=30.0, help="采集时长，秒")
-    parser.add_argument("--mode", type=int, choices=(0, 1), help="0=legacy，1=no_z_accel")
+    parser.add_argument(
+        "--mode", type=int, choices=(0, 1, 2),
+        help="0=legacy，1=no_z_accel，2=direct_z_yaw",
+    )
     parser.add_argument("--no-reset", action="store_true", help="不清零诊断累计值")
     parser.add_argument("--command", action="append", default=[], help="采集前发送命令，可重复")
     parser.add_argument("--allow-motion", action="store_true", help="明确允许发送运动命令")

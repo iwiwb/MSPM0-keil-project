@@ -164,6 +164,7 @@ static uint32_t m_diag_saturation_count = 0;
 static uint16_t m_diag_max_abs_raw_gyr_z = 0;
 static float m_diag_raw_gyro_angle_deg = 0.0f;
 static float m_diag_mahony_angle_deg = 0.0f;
+static float m_direct_yaw_deg = 0.0f;  /* 水平车专用：仅积分零偏修正后的 body-Z */
 static float m_diag_last_raw_yaw = 0.0f;
 static bool m_diag_last_raw_yaw_valid = false;
 
@@ -513,7 +514,9 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
     /* 独立累计零偏/比例修正后的 Z 轴角度，供闭合误差与 Mahony 输出对照。
      * ZRU 确认静止后不再累计，避免静止残余噪声掩盖运动误差。 */
     if (!is_still) {
-        m_diag_raw_gyro_angle_deg += base_gz * dt * 57.29578f;
+        float delta_yaw_deg = base_gz * dt * 57.29578f;
+        m_diag_raw_gyro_angle_deg += delta_yaw_deg;
+        m_direct_yaw_deg = wrap_angle_deg(m_direct_yaw_deg + delta_yaw_deg);
     }
 
     /* ── 加速度归一化 ── */
@@ -622,6 +625,12 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
     } else {
         m_yaw_holding = false;
         out->yaw = wrap_angle_deg(raw_yaw + m_yaw_offset);
+    }
+
+    /* 水平小车 A/B 模式：yaw 只由零偏修正后的 body-Z 积分得到，
+     * 完全隔离 roll/pitch Mahony 加速度反馈对欧拉 yaw 的耦合。 */
+    if (filter_mode == ICM20602_FILTER_DIRECT_Z_YAW) {
+        out->yaw = m_direct_yaw_deg;
     }
 
     /* 发布整数缩放诊断快照；临界区只覆盖结构体复制，不包围浮点解算。 */
@@ -746,13 +755,19 @@ void icm20602_reset_diagnostics(void)
 bool icm20602_set_filter_mode(icm20602_filter_mode_t mode)
 {
     if (mode != ICM20602_FILTER_LEGACY &&
-        mode != ICM20602_FILTER_NO_Z_ACCEL) {
+        mode != ICM20602_FILTER_NO_Z_ACCEL &&
+        mode != ICM20602_FILTER_DIRECT_Z_YAW) {
         return false;
     }
 
     taskENTER_CRITICAL();
+    if (mode == ICM20602_FILTER_DIRECT_Z_YAW &&
+        m_filter_mode != ICM20602_FILTER_DIRECT_Z_YAW) {
+        /* 在线切换时从当前输出起步，避免姿态服务看到角度阶跃。 */
+        m_direct_yaw_deg = (float)m_diag.sensor_yaw_deg10 * 0.1f;
+    }
     m_filter_mode = mode;
-    if (mode == ICM20602_FILTER_NO_Z_ACCEL) {
+    if (mode != ICM20602_FILTER_LEGACY) {
         m_integralFBz = 0.0f;
     }
     taskEXIT_CRITICAL();

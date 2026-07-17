@@ -46,7 +46,8 @@ typedef struct {
  */
 typedef enum {
     ICM20602_FILTER_LEGACY = 0,
-    ICM20602_FILTER_NO_Z_ACCEL = 1
+    ICM20602_FILTER_NO_Z_ACCEL = 1,
+    ICM20602_FILTER_DIRECT_Z_YAW = 2
 } icm20602_filter_mode_t;
 
 /**

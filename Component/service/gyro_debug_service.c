@@ -31,9 +31,10 @@ static bool parse_arg_i32(int32_t *value)
 
 static void send_help(void)
 {
-    uart0_sendStr("GYRO CMD TEL <0|1> | MODE <0|1> | RESET | CFG\r\n");
-    uart0_sendStr("MODE 0=legacy 1=no_z_accel\r\n");
+    uart0_sendStr("GYRO CMD TEL <0|1> | MODE <0|1|2> | RESET | CFG\r\n");
+    uart0_sendStr("MODE 0=legacy 1=no_z_accel 2=direct_z_yaw\r\n");
     uart0_sendStr("MOTION CMD BASE <rpm> | YAW <deg> | YAW10 <deg10>\r\n");
+    uart0_sendStr("MOTION CMD WHEEL <left_rpm> <right_rpm>\r\n");
     uart0_sendStr("SAFETY CMD STOP | ESTOP | CLR | HELP\r\n");
 }
 
@@ -66,6 +67,7 @@ static void handle_command(char *line)
 {
     char *cmd = strtok(line, " \t");
     int32_t value = 0;
+    int32_t value2 = 0;
 
     if (cmd == NULL) {
         return;
@@ -110,6 +112,19 @@ static void handle_command(char *line)
         g_last_base_rpm = value;
         if (app_tasks_set_yaw_target(g_last_base_rpm, g_last_target_deg10)) {
             uart0_sendStr("OK BASE\r\n");
+        } else {
+            uart0_sendStr("ERR ESTOP\r\n");
+        }
+        return;
+    }
+    if (strcmp(cmd, "WHEEL") == 0) {
+        if (!parse_arg_i32(&value) || !parse_arg_i32(&value2)) {
+            uart0_sendStr("ERR ARG\r\n");
+            return;
+        }
+        app_tasks_stop_yaw();
+        if (app_tasks_set_wheel_speed_target(value, value2)) {
+            uart0_sendStr("OK WHEEL\r\n");
         } else {
             uart0_sendStr("ERR ESTOP\r\n");
         }
