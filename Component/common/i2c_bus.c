@@ -22,6 +22,7 @@
 #include "ti_msp_dl_config.h"
 #include "delay.h"
 #include "i2c_bus.h"
+#include "common/profile.h"    /* 性能探针 */
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  配置常量
@@ -322,6 +323,8 @@ void i2c0_enable_int(void)
 
 void i2c0_irq_handler(void)
 {
+    PROFILE_START();   /* ── 探针：I2C ISR 开始 ── */
+
     /* 循环处理所有 pending 中断, 避免中断风暴 (IIDX 读取只清一个,
      * 若多个事件 pending 会反复进 ISR 耗尽 CPU)。 */
     DL_I2C_IIDX idx;
@@ -364,4 +367,9 @@ void i2c0_irq_handler(void)
             break;
         }
     }
+
+    /* ── 探针：ISR 耗时 → 更新滚动统计 ── */
+    uint32_t isr_us;
+    PROFILE_END(isr_us);
+    profile_update_isr(isr_us);
 }

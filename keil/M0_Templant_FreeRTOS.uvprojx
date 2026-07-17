@@ -679,6 +679,16 @@
               <FileType>5</FileType>
               <FilePath>../Component/common/delay.h</FilePath>
             </File>
+            <File>
+              <FileName>profile.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Component/common/profile.c</FilePath>
+            </File>
+            <File>
+              <FileName>profile.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../Component/common/profile.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>

@@ -36,6 +36,7 @@
 #include "icm20602/icm20602.h"
 #include "common/i2c_bus.h"    /* 硬件 I2C0 底层驱动 */
 #include "common/delay.h"      /* delay_ms */
+#include "common/profile.h"    /* 性能探针：SysTick µs 级计时 */
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  I2C 寄存器读写 (基于 mspm0_i2c 硬件 I2C0)
@@ -293,6 +294,8 @@ static float wrap_angle_deg(float angle)
 
 static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
 {
+    PROFILE_START();   /* ── 探针：记录 SysTick 起始值 ── */
+
     int16_t acc_x, acc_y, acc_z;
     int16_t gyr_x, gyr_y, gyr_z;
     float ax, ay, az, gx, gy, gz;
@@ -360,6 +363,10 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
             twoKi = 0.05f;
         }
     }
+
+    /* ── 分段探针 §1: dt + 单位换算 + KpKi = 基础开销 ── */
+    PROFILE_SNAP(g_prof_sect_dtconv, _prof_start_val);
+    uint32_t _t_sect2 = SysTick->VAL;
 
     /* ── ZRU: 三轴静止零角速度更新 ──
      * 用 100ms 三轴窗口均值区分噪声与真实慢转动。三维运动时任一轴
@@ -462,6 +469,10 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
         }
     }
 
+    /* ── 分段探针 §2: ZRU 静止检测 ── */
+    PROFILE_SNAP(g_prof_sect_zru, _t_sect2);
+    uint32_t _t_sect3 = SysTick->VAL;
+
     /* ── 加速度归一化 ── */
     recipNorm = 1.0f / sqrtf(ax * ax + ay * ay + az * az);
     if (isnan(recipNorm) || isinf(recipNorm) || recipNorm == 0.0f) {
@@ -471,6 +482,10 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
     ax *= recipNorm;
     ay *= recipNorm;
     az *= recipNorm;
+
+    /* ── 分段探针 §3: 加速度归一化 ── */
+    PROFILE_SNAP(g_prof_sect_accel, _t_sect3);
+    uint32_t _t_sect4 = SysTick->VAL;
 
     /* ── 重力参考方向 (当前四元数预测) + 误差叉积 + PI 补偿 ── */
     {
@@ -508,6 +523,10 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
         gz += twoKp * halfez;
     }
 
+    /* ── 分段探针 §4: 重力叉积 + PI 补偿 ── */
+    PROFILE_SNAP(g_prof_sect_gravity, _t_sect4);
+    uint32_t _t_sect5 = SysTick->VAL;
+
     /* ── 标准 Mahony：用完成 PI 反馈后的角速度计算四元数微分 ──
      * 旧实现先算 qDot，随后修改 gx/gy/gz 却未重算，同时又把未乘增益的
      * half-error 直接加到 qDot，会把加速度误差持续注入 yaw。 */
@@ -534,6 +553,10 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
     q_y *= recipNorm;
     q_z *= recipNorm;
 
+    /* ── 分段探针 §5: 四元数微分+积分+归一化 ── */
+    PROFILE_SNAP(g_prof_sect_quat, _t_sect5);
+    uint32_t _t_sect6 = SysTick->VAL;
+
     /* ── 四元数 → 欧拉角 (Z-Y-X) ──
      * 静止时保持 yaw 并同步更新 offset；恢复运动后连续、无跳变。 */
     out->roll  = atan2f(2.0f * (q_w * q_x + q_y * q_z),
@@ -554,6 +577,14 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
         m_yaw_holding = false;
         out->yaw = wrap_angle_deg(raw_yaw + m_yaw_offset);
     }
+
+    /* ── 分段探针 §6: 欧拉角转换 (atan2f×3 + asinf) ── */
+    PROFILE_SNAP(g_prof_sect_euler, _t_sect6);
+
+    /* ── 探针：计算耗时并更新滚动统计 ── */
+    uint32_t mahony_us;
+    PROFILE_END(mahony_us);
+    profile_update_mahony(mahony_us);
 
     return 0;
 }

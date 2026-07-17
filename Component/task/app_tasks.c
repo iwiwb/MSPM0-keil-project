@@ -30,6 +30,7 @@
 #include "service/attitude_service.h"
 #include "service/yaw_loop_service.h"
 #include "common/util.h"
+#include "common/profile.h"    /* 性能探针 */
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -224,6 +225,10 @@ static void attitude_task(void *pvParameters)
 
     attitude_service_reset();
     (void)ulTaskNotifyTake(pdTRUE, 0);   /* 清除启动期间可能残留的通知位 */
+
+    /* 帧率统计：记录上一帧时间戳 (SysTick cycle stamp) */
+    uint32_t last_frame_stamp = 0;
+
     for (;;) {
         /* 启动 I2C 异步 DMA 读取（非阻塞，立即返回）。
          * 如果总线忙（上次传输未完成），等 1ms 后重试。 */
@@ -241,6 +246,27 @@ static void attitude_task(void *pvParameters)
             if (icm20602_async_finish(&att) == 0) {
                 attitude_service_process_sample(att.pitch, att.roll, att.yaw);
             }
+        }
+
+        /* ── 帧率计算：每 100 帧更新一次 g_prof_frame_rate_hz10 ── */
+        {
+            uint32_t now_stamp = (uint32_t)xTaskGetTickCount() *
+                (SysTick->LOAD + 1U) + (SysTick->LOAD - SysTick->VAL);
+            if (last_frame_stamp != 0 && now_stamp > last_frame_stamp) {
+                static uint32_t accum_us = 0;
+                static uint32_t frame_cnt = 0;
+                accum_us += (now_stamp - last_frame_stamp) /
+                            PROFILE_CYCLES_PER_US;
+                frame_cnt++;
+                if (frame_cnt >= 100) {
+                    g_prof_frame_rate_hz10 =
+                        (100000U * 10U) / accum_us;
+                    g_prof_frame_total_us = accum_us / 100U;
+                    accum_us = 0;
+                    frame_cnt = 0;
+                }
+            }
+            last_frame_stamp = now_stamp;
         }
     }
 }
@@ -389,6 +415,7 @@ static void oled_task(void *pvParameters)
     (void)pvParameters;
     bool attitude_seen = false;    /* 是否曾读到过有效姿态，区分"稳定中"与"失效" */
     uint16_t clear_count = 99;     /* 初始 99 确保首帧执行一次清屏 */
+    char prof_buf[64];             /* 性能摘要缓冲区 */
 
     OLED_Init();
     OLED_Clear();
@@ -416,8 +443,8 @@ static void oled_task(void *pvParameters)
             /* 状态 1：等待 MPU 稳定（约 20s） */
             OLED_vsprint(0, 0, 16, "ICM stabilizing");
             OLED_vsprint(0, 16, 16, "keep IMU still  ");
-            oled_print_yaw_target(&yaw_state);
-            OLED_vsprint(0, 48, 16, "yaw not ready  ");
+            OLED_vsprint(0, 32, 16, "yaw not ready  ");
+            OLED_vsprint(0, 48, 16, "M:--- I:---    ");
         } else if (!attitude.valid) {
             /* 状态 2：MPU 曾稳定过但现在失效（通信丢失等） */
             OLED_vsprint(0, 0, 16, "icm failure    ");
@@ -425,12 +452,7 @@ static void oled_task(void *pvParameters)
             OLED_vsprint(0, 32, 16, "yaw now   : ---");
             OLED_vsprint(0, 48, 16, "check ICM20602 ");
         } else {
-            /* 状态 3：正常显示，5 行 */
-            /* YT: 目标角 + ON/OFF */
-            /* YN: 当前实际角 */
-            /* YE: 误差角（目标 - 当前） */
-            /* B: 基准速度 (RPM) */
-            /* T: 转向量 (RPM) */
+            /* 状态 3：正常显示，4 行 yaw 状态 + 1 行性能 */
             int32_t tgt_abs = util_abs_i32(yaw_state.target_yaw_deg10);
             int32_t now_abs = util_abs_i32(attitude.yaw_deg10);
             int32_t err_abs = util_abs_i32(yaw_state.error_yaw_deg10);
@@ -441,13 +463,14 @@ static void oled_task(void *pvParameters)
             OLED_vsprint(0, 0, 16, "YT:%c%3ld.%1ld %s", tgt_sign,
                          (long)(tgt_abs / 10), (long)(tgt_abs % 10),
                          yaw_state.enabled ? "ON " : "OFF");
-            OLED_vsprint(0, 16, 16, "YN:%c%3ld.%1ld", now_sign,
-                         (long)(now_abs / 10), (long)(now_abs % 10));
-            OLED_vsprint(0, 32, 16, "YE:%c%3ld.%1ld", err_sign,
-                         (long)(err_abs / 10), (long)(err_abs % 10));
-            OLED_vsprint(0, 48, 16, "B:%4ld T:%4ld",
-                         (long)yaw_state.base_speed_rpm,
+            OLED_vsprint(0, 16, 16, "YN:%c%3ld.%1ld B:%4ld", now_sign,
+                         (long)(now_abs / 10), (long)(now_abs % 10),
+                         (long)yaw_state.base_speed_rpm);
+            OLED_vsprint(0, 32, 16, "YE:%c%3ld.%1ld T:%4ld", err_sign,
+                         (long)(err_abs / 10), (long)(err_abs % 10),
                          (long)yaw_state.turn_rpm);
+            /* 第 5 行：性能摘要 M=Mahony(I2C_ISR) F=帧率 L=CPU占用‰ */
+            OLED_vsprint(0, 48, 16, "%s", profile_get_summary(prof_buf, sizeof(prof_buf)));
         }
 
         OLED_Refresh();
@@ -466,6 +489,8 @@ static void oled_task(void *pvParameters)
  */
 void app_tasks_start(void)
 {
+    profile_init();   /* 性能探针初始化（需在 SysTick 就绪后调用） */
+
     /* 所有 service 必须全部初始化成功，否则不启动调度器 */
     if (!attitude_service_init() || !yaw_loop_service_init() ||
         !speed_service_init()) {

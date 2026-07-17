@@ -1,0 +1,17 @@
+# OpenOCD gdbserver config (ATTACH mode - no reset)
+# Usage: openocd.exe -f scripts/gdbserver.ocd
+#
+# 关键: 只用 init，不用 reset halt。
+# 这样连接时不会复位芯片，探针变量保留运行中的值。
+
+source [find interface/cmsis-dap.cfg]
+adapter speed 1000
+transport select swd
+source [find target/ti_mspm0.cfg]
+
+gdb_port 3333
+tcl_port disabled
+telnet_port disabled
+
+init
+echo "=== OpenOCD ready (attach mode, no reset). GDB on port 3333 ==="
