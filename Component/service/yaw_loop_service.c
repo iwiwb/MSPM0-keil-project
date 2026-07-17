@@ -196,28 +196,6 @@ bool yaw_loop_service_set_target(int32_t base_speed_rpm,
 }
 
 
-bool yaw_loop_service_disable(void)
-{
-    yaw_target_msg_t target = {0};
-    app_yaw_status_t state = {0};
-
-    if (g_yaw_target_queue == NULL || g_yaw_state_queue == NULL) {
-        return false;
-    }
-
-    target.enabled = false;
-    target.reset_pid = true;
-    (void)xQueuePeek(g_yaw_state_queue, &state, 0);
-    state.base_speed_rpm = 0;
-    state.target_yaw_deg10 = 0;
-    state.turn_rpm = 0;
-    state.enabled = false;
-    state.settled = false;
-    state.speed_ff_enable = false;
-    (void)xQueueOverwrite(g_yaw_state_queue, &state);
-    return (xQueueOverwrite(g_yaw_target_queue, &target) == pdPASS);
-}
-
 bool yaw_loop_service_get_status(app_yaw_status_t *out)
 {
     if (out == NULL || g_yaw_state_queue == NULL ||

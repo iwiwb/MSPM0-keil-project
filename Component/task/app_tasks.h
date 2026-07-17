@@ -111,12 +111,6 @@ bool app_tasks_set_wheel_speed_target(int32_t left_rpm, int32_t right_rpm);
  */
 bool app_tasks_set_yaw_target(int32_t base_speed_rpm, int32_t target_yaw_deg10);
 
-/** 调试分支安全控制：急停锁存、解除急停（保持停车）、普通停止。 */
-void app_tasks_estop(void);
-void app_tasks_clear_estop(void);
-void app_tasks_stop_yaw(void);
-bool app_tasks_is_estop_latched(void);
-
 /**
  * @brief  等待 yaw 到位且两轮停止。
  * @param  timeout_ms  超时 (ms)。0=非阻塞轮询，立即返回。

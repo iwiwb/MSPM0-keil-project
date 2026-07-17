@@ -19,11 +19,10 @@
  *   ── 解算原理 (Mahony 四元数互补滤波) ──
  *     1) 约 1kHz 异步读取 6 轴原始数据 (突发 14 字节)
  *     2) 加速度计归一化 → 重力参考方向叉积求姿态误差
- *     3) PI 补偿陀螺仪 → 四元数积分 → 归一化
- *     4) 四元数 → pitch/roll/yaw (°)
- *   动态 Kp/Ki: 检测到剧烈运动 (|a|>1.2g) 时增大增益, 加快收敛。
- *   yaw 无磁力计绝对参考；使用 ZRU 零速更新、窗口去抖和连续 offset
- *   补偿抑制静止漂移，同时保留运动期间的真实积分。
+ *     3) PI 补偿陀螺仪 → 四元数积分 → 得到 pitch/roll
+ *     4) yaw 独立积分零偏修正后的 Z 轴角速度，避免车辆线加速度耦合
+ *   yaw 无磁力计绝对参考；使用 ZRU 零速更新抑制静止漂移，运动期间
+ *   使用统一实测比例积分。该方案面向基本水平运动的两轮小车。
  */
 
 #include "ti_msp_dl_config.h"
@@ -144,9 +143,7 @@ static int32_t m_zru_sum_x = 0;        /* ZRU 静止原始三轴累计 */
 static int32_t m_zru_sum_y = 0;
 static int32_t m_zru_sum_z = 0;
 static uint16_t m_zru_count = 0;       /* ZRU 累计样本数 */
-static float m_yaw_offset = 0.0f;      /* 补偿静止时四元数 X/Y 修正对 yaw 的耦合 */
-static float m_held_yaw = 0.0f;
-static bool m_yaw_holding = false;
+static float m_direct_yaw_deg = 0.0f;  /* 水平车 yaw：仅积分零偏修正后的 Z 轴 */
 
 /** @brief 1kHz 默认积分步长；仅首次调用或时间戳异常时使用。 */
 #define MAHONY_DT_DEFAULT  0.001f
@@ -154,37 +151,14 @@ static bool m_yaw_holding = false;
 /** @brief 上次单调 cycle 时间戳；FreeRTOS tick + SysTick->VAL 组合。 */
 static uint32_t m_last_cycle_stamp = 0;
 
-/* 调试分支诊断状态：默认不改变历史解算行为。 */
-static volatile icm20602_filter_mode_t m_filter_mode = ICM20602_FILTER_DIRECT_Z_YAW;
-static icm20602_diag_t m_diag;
-static uint32_t m_diag_sequence = 0;
-static uint32_t m_diag_sample_count = 0;
-static uint32_t m_diag_dt_fallback_count = 0;
-static uint32_t m_diag_saturation_count = 0;
-static uint16_t m_diag_max_abs_raw_gyr_z = 0;
-static float m_diag_raw_gyro_angle_deg = 0.0f;
-static float m_diag_mahony_angle_deg = 0.0f;
-static float m_direct_yaw_deg = 0.0f;  /* 水平车专用：仅积分零偏修正后的 body-Z */
-static float m_diag_last_raw_yaw = 0.0f;
-static bool m_diag_last_raw_yaw_valid = false;
-
 /**
- * @brief 陀螺量程与换算参数。
- * @note  实测 ±250°/s 模式在 180°阶跃时 raw_gyr_z 达 32511（99.2%满量程），
- *        缺少峰值余量，因此调试分支切换到 ±500°/s。
+ * @brief 陀螺量程与实车标定参数。
+ * @note  ±250°/s 模式实测峰值达到 32511 LSB，存在削顶；切换到 ±500°/s。
+ *        旧正负独立系数会把转动用时零偏混入方向比例，改为统一比例。
+ *        8轮长测（约2880°累计转动）物理零点误差验证在 ±2°内。
  */
-#define GYRO_FULL_SCALE_DPS  500U
 #define GYRO_LSB_PER_DPS     65.5f
 #define GYRO_SCALE_RAD       ((1.0f / GYRO_LSB_PER_DPS) * 0.01745329252f)
-#define GYRO_SATURATION_LSB  32000
-
-/**
- * @brief Z 轴统一灵敏度系数。
- * @note  旧正/负系数 1.006374/1.011994 把转动用时零偏混入方向比例，
- *        4轮平衡往返验证双向偏差已消除；随后8轮长测的净转角约+1080°，
- *        物理零点读数为+4.7°，说明统一比例仍高约0.44%。按闭合量修正：
- *        1.009176 × 1074.5 / 1079.2 = 1.004781。
- */
 #define GYRO_SCALE_Z         (GYRO_SCALE_RAD * 1.004781f)
 
 /** @brief 加速度归一化系数: ±2g → 1/16384 g/LSB */
@@ -312,39 +286,23 @@ static float wrap_angle_deg(float angle)
     return angle;
 }
 
-static int32_t float_to_scaled_i32(float value, float scale)
-{
-    float scaled = value * scale;
-    return (scaled >= 0.0f) ? (int32_t)(scaled + 0.5f)
-                            : (int32_t)(scaled - 0.5f);
-}
-
 static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
 {
     int16_t acc_x, acc_y, acc_z;
-    int16_t temp_raw;
     int16_t gyr_x, gyr_y, gyr_z;
     float ax, ay, az, gx, gy, gz;
     float base_gz;
-    float acc_norm = 1.0f;
     float recipNorm;
     float qDot1, qDot2, qDot3, qDot4;
     float twoKp, twoKi;
     float halfex = 0.0f, halfey = 0.0f, halfez = 0.0f;
     float dt;
-    uint32_t dt_measured_us = 1000U;
-    bool dt_fallback = false;
     bool is_still = false;
-    icm20602_filter_mode_t filter_mode;
-
-    taskENTER_CRITICAL();
-    filter_mode = m_filter_mode;
-    taskEXIT_CRITICAL();
 
     acc_x = ((int16_t)buf[0]  << 8) | buf[1];
     acc_y = ((int16_t)buf[2]  << 8) | buf[3];
     acc_z = ((int16_t)buf[4]  << 8) | buf[5];
-    temp_raw = ((int16_t)buf[6] << 8) | buf[7];
+    /* buf[6..7] = 温度, 跳过 */
     gyr_x = ((int16_t)buf[8]  << 8) | buf[9];
     gyr_y = ((int16_t)buf[10] << 8) | buf[11];
     gyr_z = ((int16_t)buf[12] << 8) | buf[13];
@@ -368,11 +326,8 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
     } else {
         uint32_t delta_cycles = cycle_stamp - m_last_cycle_stamp;
         dt = (float)delta_cycles / (float)CPUCLK_FREQ;
-        dt_measured_us = (uint32_t)(dt * 1000000.0f + 0.5f);
         if (dt < 0.0002f || dt > 0.005f) {
             dt = MAHONY_DT_DEFAULT;
-            dt_fallback = true;
-            m_diag_dt_fallback_count++;
         }
     }
     m_last_cycle_stamp = cycle_stamp;
@@ -390,25 +345,16 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
     gz = corrected_gz_lsb * GYRO_SCALE_Z;
     base_gz = gz;
 
-    /* 统计接近满量程的样本，阈值保留约 2.3% 峰值余量。 */
+    /* ── 动态 Kp/Ki: 剧烈运动 (|a|>1.2g) 时增大增益 ── */
     {
-        int32_t abs_raw_gz = (gyr_z < 0) ? -(int32_t)gyr_z : (int32_t)gyr_z;
-        if ((uint32_t)abs_raw_gz > m_diag_max_abs_raw_gyr_z) {
-            m_diag_max_abs_raw_gyr_z = (uint16_t)abs_raw_gz;
+        float absAcc = sqrtf(ax * ax + ay * ay + az * az);
+        if (absAcc > 1.2f) {
+            twoKp = 30.0f;
+            twoKi = 0.1f;
+        } else {
+            twoKp = 20.0f;
+            twoKi = 0.05f;
         }
-        if (abs_raw_gz >= GYRO_SATURATION_LSB) {
-            m_diag_saturation_count++;
-        }
-    }
-
-    /* ── 动态 Kp/Ki: 保留历史行为供基线测试 ── */
-    acc_norm = sqrtf(ax * ax + ay * ay + az * az);
-    if (acc_norm > 1.2f) {
-        twoKp = 30.0f;
-        twoKi = 0.1f;
-    } else {
-        twoKp = 20.0f;
-        twoKi = 0.05f;
     }
 
     /* ── ZRU: 三轴静止零角速度更新 ──
@@ -512,12 +458,11 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
         }
     }
 
-    /* 独立累计零偏/比例修正后的 Z 轴角度，供闭合误差与 Mahony 输出对照。
-     * ZRU 确认静止后不再累计，避免静止残余噪声掩盖运动误差。 */
+    /* yaw 与 Mahony 四元数解耦：小车运动时只积分零偏修正后的 body-Z，
+     * ZRU 确认静止后停止积分。这样线加速度只影响 roll/pitch，不再改写 yaw。 */
     if (!is_still) {
-        float delta_yaw_deg = base_gz * dt * 57.29578f;
-        m_diag_raw_gyro_angle_deg += delta_yaw_deg;
-        m_direct_yaw_deg = wrap_angle_deg(m_direct_yaw_deg + delta_yaw_deg);
+        m_direct_yaw_deg = wrap_angle_deg(
+            m_direct_yaw_deg + base_gz * dt * 57.29578f);
     }
 
     /* ── 加速度归一化 ── */
@@ -550,26 +495,20 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
         if (twoKi > 0.0f) {
             m_integralFBx += twoKi * halfex * dt;
             m_integralFBy += twoKi * halfey * dt;
+            m_integralFBz += twoKi * halfez * dt;
             gx += m_integralFBx;
             gy += m_integralFBy;
-
-            if (filter_mode == ICM20602_FILTER_LEGACY) {
-                m_integralFBz += twoKi * halfez * dt;
-                gz += m_integralFBz;
-            } else {
-                /* A/B 模式：禁止加速度误差经 Z 轴 PI 注入 yaw。 */
-                m_integralFBz = 0.0f;
-            }
+            gz += m_integralFBz;
         } else {
             m_integralFBx = 0.0f;
             m_integralFBy = 0.0f;
             m_integralFBz = 0.0f;
         }
+        /* 完整三轴反馈仅用于四元数重力对齐（roll/pitch）；
+         * 对外 yaw 已与该反馈解耦。 */
         gx += twoKp * halfex;
         gy += twoKp * halfey;
-        if (filter_mode == ICM20602_FILTER_LEGACY) {
-            gz += twoKp * halfez;
-        }
+        gz += twoKp * halfez;
     }
 
     /* ── 标准 Mahony：用完成 PI 反馈后的角速度计算四元数微分 ──
@@ -598,74 +537,12 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
     q_y *= recipNorm;
     q_z *= recipNorm;
 
-    /* ── 四元数 → 欧拉角 (Z-Y-X) ──
-     * 静止时保持 yaw 并同步更新 offset；恢复运动后连续、无跳变。 */
+    /* 四元数只负责 roll/pitch；yaw 使用独立 Z 轴积分。 */
     out->roll  = atan2f(2.0f * (q_w * q_x + q_y * q_z),
                         1.0f - 2.0f * (q_x * q_x + q_y * q_y)) * 57.29578f;
     out->pitch = asinf(2.0f * (q_w * q_y - q_z * q_x)) * 57.29578f;
+    out->yaw = m_direct_yaw_deg;
 
-    float raw_yaw = atan2f(2.0f * (q_w * q_z + q_x * q_y),
-                           1.0f - 2.0f * (q_y * q_y + q_z * q_z)) * 57.29578f;
-
-    /* 解卷绕 Mahony 原始 yaw，避免 ±180° 回绕掩盖多圈累计误差。 */
-    if (m_diag_last_raw_yaw_valid) {
-        m_diag_mahony_angle_deg += wrap_angle_deg(raw_yaw - m_diag_last_raw_yaw);
-    } else {
-        m_diag_last_raw_yaw_valid = true;
-    }
-    m_diag_last_raw_yaw = raw_yaw;
-
-    if (is_still) {
-        if (!m_yaw_holding) {
-            m_held_yaw = wrap_angle_deg(raw_yaw + m_yaw_offset);
-            m_yaw_holding = true;
-        }
-        /* 持续调整 offset，使退出静止时 raw+offset 与保持值连续。 */
-        m_yaw_offset = wrap_angle_deg(m_held_yaw - raw_yaw);
-        out->yaw = m_held_yaw;
-    } else {
-        m_yaw_holding = false;
-        out->yaw = wrap_angle_deg(raw_yaw + m_yaw_offset);
-    }
-
-    /* 水平小车 A/B 模式：yaw 只由零偏修正后的 body-Z 积分得到，
-     * 完全隔离 roll/pitch Mahony 加速度反馈对欧拉 yaw 的耦合。 */
-    if (filter_mode == ICM20602_FILTER_DIRECT_Z_YAW) {
-        out->yaw = m_direct_yaw_deg;
-    }
-
-    /* 发布整数缩放诊断快照；临界区只覆盖结构体复制，不包围浮点解算。 */
-    {
-        icm20602_diag_t diag = {0};
-        m_diag_sample_count++;
-        diag.sequence = ++m_diag_sequence;
-        diag.sample_count = m_diag_sample_count;
-        diag.dt_fallback_count = m_diag_dt_fallback_count;
-        diag.saturation_count = m_diag_saturation_count;
-        diag.dt_measured_us = dt_measured_us;
-        diag.dt_used_us = (uint32_t)(dt * 1000000.0f + 0.5f);
-        diag.corrected_gz_mdps = float_to_scaled_i32(base_gz * 57.29578f, 1000.0f);
-        diag.feedback_gz_mdps = float_to_scaled_i32(gz * 57.29578f, 1000.0f);
-        diag.gyro_zero_z_milli_lsb = float_to_scaled_i32(gyro_zero_z, 1000.0f);
-        diag.raw_gyro_angle_deg10 = float_to_scaled_i32(m_diag_raw_gyro_angle_deg, 10.0f);
-        diag.mahony_angle_deg10 = float_to_scaled_i32(m_diag_mahony_angle_deg, 10.0f);
-        diag.sensor_yaw_deg10 = float_to_scaled_i32(out->yaw, 10.0f);
-        diag.halfez_u6 = float_to_scaled_i32(halfez, 1000000.0f);
-        diag.integral_fbz_urad_s = float_to_scaled_i32(m_integralFBz, 1000000.0f);
-        diag.raw_gyr_z = gyr_z;
-        diag.raw_temp = temp_raw;
-        diag.max_abs_raw_gyr_z = m_diag_max_abs_raw_gyr_z;
-        diag.accel_norm_mg = (uint16_t)(acc_norm * 1000.0f + 0.5f);
-        diag.full_scale_dps = GYRO_FULL_SCALE_DPS;
-        diag.filter_mode = (uint8_t)filter_mode;
-        diag.still = is_still;
-
-        taskENTER_CRITICAL();
-        m_diag = diag;
-        taskEXIT_CRITICAL();
-    }
-
-    (void)dt_fallback; /* 具体次数已累计到诊断快照。 */
     return 0;
 }
 
@@ -684,7 +561,7 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
  *         4) 三轴陀螺软校准 (256×10ms ≈ 2.56s)
  *         5) 清 INT 状态残留, 标记就绪
  *
- *         初始化时间: ~1.2s (主要耗时在软校准采样)
+ *         初始化时间: 约2.9s（含复位等待和2.56s软校准）
  */
 int icm20602_init(void)
 {
@@ -720,64 +597,6 @@ int icm20602_init(void)
 int icm20602_is_ready(void)
 {
     return g_icm20602_ready;
-}
-
-bool icm20602_get_diagnostics(icm20602_diag_t *out)
-{
-    if (out == NULL || m_diag_sample_count == 0U) {
-        return false;
-    }
-
-    taskENTER_CRITICAL();
-    *out = m_diag;
-    taskEXIT_CRITICAL();
-    return true;
-}
-
-void icm20602_reset_diagnostics(void)
-{
-    taskENTER_CRITICAL();
-    m_diag_sequence = 0U;
-    m_diag_sample_count = 0U;
-    m_diag_dt_fallback_count = 0U;
-    m_diag_saturation_count = 0U;
-    m_diag_max_abs_raw_gyr_z = 0U;
-    m_diag_raw_gyro_angle_deg = 0.0f;
-    m_diag_mahony_angle_deg = 0.0f;
-    m_diag_last_raw_yaw = 0.0f;
-    m_diag_last_raw_yaw_valid = false;
-    {
-        icm20602_diag_t empty = {0};
-        m_diag = empty;
-    }
-    taskEXIT_CRITICAL();
-}
-
-bool icm20602_set_filter_mode(icm20602_filter_mode_t mode)
-{
-    if (mode != ICM20602_FILTER_LEGACY &&
-        mode != ICM20602_FILTER_NO_Z_ACCEL &&
-        mode != ICM20602_FILTER_DIRECT_Z_YAW) {
-        return false;
-    }
-
-    taskENTER_CRITICAL();
-    if (mode == ICM20602_FILTER_DIRECT_Z_YAW &&
-        m_filter_mode != ICM20602_FILTER_DIRECT_Z_YAW) {
-        /* 在线切换时从当前输出起步，避免姿态服务看到角度阶跃。 */
-        m_direct_yaw_deg = (float)m_diag.sensor_yaw_deg10 * 0.1f;
-    }
-    m_filter_mode = mode;
-    if (mode != ICM20602_FILTER_LEGACY) {
-        m_integralFBz = 0.0f;
-    }
-    taskEXIT_CRITICAL();
-    return true;
-}
-
-icm20602_filter_mode_t icm20602_get_filter_mode(void)
-{
-    return m_filter_mode;
 }
 
 int icm20602_get_attitude(icm_attitude_t *out)

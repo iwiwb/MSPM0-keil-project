@@ -9,7 +9,6 @@
 #ifndef _I2C_BUS_H_
 #define _I2C_BUS_H_
 
-#include <stdbool.h>
 #include <stdint.h>
 
 /** @brief I2C0 总线初始化 (复位 + 配置引脚 + 上电)。 */
@@ -73,18 +72,6 @@ int i2c0_read_async(uint8_t slave_addr,
 
 /** 查询异步读状态。 */
 i2c0_async_status_t i2c0_async_get_status(void);
-
-/** @brief 异步 I2C 诊断计数。 */
-typedef struct {
-    uint32_t start_reject_count; /**< 参数错误、前次未完成或总线忙导致的启动拒绝 */
-    uint32_t complete_count;     /**< 成功完成的异步读取次数 */
-    uint32_t error_count;        /**< NACK、仲裁丢失或短读次数 */
-    uint32_t short_read_count;   /**< RX_DONE 时接收字节少于期望值次数 */
-} i2c0_async_stats_t;
-
-/** 读取/清零异步 I2C 诊断计数。 */
-bool i2c0_async_get_stats(i2c0_async_stats_t *out);
-void i2c0_async_reset_stats(void);
 
 /** 使能 I2C0 控制器中断 (异步读需要)。 */
 void i2c0_enable_int(void);
