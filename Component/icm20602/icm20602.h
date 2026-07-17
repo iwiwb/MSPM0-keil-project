@@ -56,7 +56,7 @@ typedef struct {
     uint32_t sequence;                 /**< 快照序号 */
     uint32_t sample_count;             /**< 已完成解算帧数 */
     uint32_t dt_fallback_count;        /**< dt 异常回退 1ms 次数 */
-    uint32_t saturation_count;         /**< |raw_gyr_z| >= 32700 次数 */
+    uint32_t saturation_count;         /**< |raw_gyr_z| >= 32000 次数 */
     uint32_t dt_measured_us;           /**< 本帧测得采样间隔 (us) */
     uint32_t dt_used_us;               /**< 本帧实际积分间隔 (us) */
     int32_t corrected_gz_mdps;         /**< 零偏/比例修正后 Z 角速度 (0.001°/s) */

@@ -9,7 +9,7 @@
  *     - I2C 地址: 0x69 (MPU6050 为 0x68; SA0 接高)
  *     - WHO_AM_I: 0x12 (MPU6050 为 0x68)
  *     - 数据寄存器 0x3B..0x48 布局完全一致 (AccXYZ + Temp2B + GyroXYZ)
- *     - 量程寄存器位定义一致 (本驱动用 ±250°/s + ±2g)
+ *     - 量程寄存器位定义一致 (本驱动用 ±500°/s + ±2g)
  *   I2C 后端复用 mspm0_i2c_write/read (硬件 I2C0, PA0/PA1)。
  *
  *   ── 硬件连接 ──
@@ -167,17 +167,22 @@ static float m_diag_mahony_angle_deg = 0.0f;
 static float m_diag_last_raw_yaw = 0.0f;
 static bool m_diag_last_raw_yaw_valid = false;
 
-/** @brief 陀螺量程换算系数: ±250°/s → (250/32768)*(π/180) ≈ 0.000133 */
-#define GYRO_SCALE_250       0.000133f
+/**
+ * @brief 陀螺量程与换算参数。
+ * @note  实测 ±250°/s 模式在 180°阶跃时 raw_gyr_z 达 32511（99.2%满量程），
+ *        缺少峰值余量，因此调试分支切换到 ±500°/s。
+ */
+#define GYRO_FULL_SCALE_DPS  500U
+#define GYRO_LSB_PER_DPS     65.5f
+#define GYRO_SCALE_RAD       ((1.0f / GYRO_LSB_PER_DPS) * 0.01745329252f)
+#define GYRO_SATURATION_LSB  32000
 
 /**
- * @brief Z 轴正负方向实测灵敏度校准
- * @note  水平连续三圈标定结果：
- *        负方向(顺时针) -1067.2°/目标-1080° → ×1.011994
- *        正方向(逆时针) +1073.16°/目标+1080° → ×1.006374
+ * @brief Z 轴正负方向历史灵敏度系数。
+ * @note  暂时保留用于量程 A/B；完成多速度回归后将改为比例+时间零偏模型。
  */
-#define GYRO_SCALE_Z_NEG     (GYRO_SCALE_250 * 1.011994f)
-#define GYRO_SCALE_Z_POS     (GYRO_SCALE_250 * 1.006374f)
+#define GYRO_SCALE_Z_NEG     (GYRO_SCALE_RAD * 1.011994f)
+#define GYRO_SCALE_Z_POS     (GYRO_SCALE_RAD * 1.006374f)
 
 /** @brief 加速度归一化系数: ±2g → 1/16384 g/LSB */
 #define ACC_SCALE_2G     (1.0f / 16384.0f)
@@ -211,7 +216,7 @@ static bool m_diag_last_raw_yaw_valid = false;
  *   - 采样率 1kHz (SMPLRT_DIV=0)
  *   - 陀螺低通 92Hz (CONFIG=Band_92Hz)
  *   - 加速度低通 92Hz (ACCEL_CONFIG_2=Band_92Hz)
- *   - 陀螺 ±250°/s, 加速度 ±2g
+ *   - 陀螺 ±500°/s, 加速度 ±2g
  *   - FIFO 关闭
  *   - INT 引脚: 低有效 50us 脉冲 (INT_PIN_CFG=0x80), 兼容下降沿
  *   - Data_Ready 中断使能 (INT_ENABLE=0x01); 当前未接 INT, 仅配置寄存器
@@ -233,7 +238,7 @@ static void icm_register_init(void)
     /* DLPF: 1kHz 下用 92Hz (Band_92Hz), 滤波延迟小, 适合高速解算。
      * 旧 100Hz 用 5Hz; 1kHz 若仍用 5Hz 会严重滞后。 */
     icm_write_reg(ICM20602_CONFIG,         Band_92Hz);   /* 陀螺 DLPF 92Hz */
-    icm_write_reg(ICM20602_GYRO_CONFIG,    gyro_250);    /* ±250°/s */
+    icm_write_reg(ICM20602_GYRO_CONFIG,    gyro_500);    /* ±500°/s，避免原地旋转削顶 */
     icm_write_reg(ICM20602_ACCEL_CONFIG,   acc_2g);      /* ±2g */
     icm_write_reg(ICM20602_ACCEL_CONFIG_2, Band_92Hz);   /* 加速度 DLPF 92Hz */
     icm_write_reg(ICM20602_FIFO_EN,        0x00);         /* 关 FIFO */
@@ -371,25 +376,25 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
 
     /* ── 单位换算 ──
      * 加速度: LSB / 16384 → g (±2g 量程)
-     * 陀螺:   LSB × 0.000133 → rad/s (±250°/s, 已含 °→rad) */
+     * 陀螺:   LSB / 65.5 × π/180 → rad/s (±500°/s) */
     ax = (float)acc_x * ACC_SCALE_2G;
     ay = (float)acc_y * ACC_SCALE_2G;
     az = (float)acc_z * ACC_SCALE_2G;
     /* 保留三轴零偏的小数部分；Z 轴使用正负方向独立标定比例。 */
     float corrected_gz_lsb = (float)gyr_z - gyro_zero_z;
-    gx = ((float)gyr_x - gyro_zero_x) * GYRO_SCALE_250;
-    gy = ((float)gyr_y - gyro_zero_y) * GYRO_SCALE_250;
+    gx = ((float)gyr_x - gyro_zero_x) * GYRO_SCALE_RAD;
+    gy = ((float)gyr_y - gyro_zero_y) * GYRO_SCALE_RAD;
     gz = corrected_gz_lsb *
          ((corrected_gz_lsb >= 0.0f) ? GYRO_SCALE_Z_POS : GYRO_SCALE_Z_NEG);
     base_gz = gz;
 
-    /* 统计 ±250°/s 量程饱和。阈值留 68 LSB 余量，避免只在精确端点才计数。 */
+    /* 统计接近满量程的样本，阈值保留约 2.3% 峰值余量。 */
     {
         int32_t abs_raw_gz = (gyr_z < 0) ? -(int32_t)gyr_z : (int32_t)gyr_z;
         if ((uint32_t)abs_raw_gz > m_diag_max_abs_raw_gyr_z) {
             m_diag_max_abs_raw_gyr_z = (uint16_t)abs_raw_gz;
         }
-        if (abs_raw_gz >= 32700) {
+        if (abs_raw_gz >= GYRO_SATURATION_LSB) {
             m_diag_saturation_count++;
         }
     }
@@ -410,7 +415,7 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
     {
         const float ACC_MAG_THRESHOLD = 0.05f;
         const float ACC_DZ_THRESHOLD  = 0.03f;
-        const float GYRO_SPIKE_LSB    = 262.0f;    /* 2°/s */
+        const float GYRO_SPIKE_LSB    = 2.0f * GYRO_LSB_PER_DPS;
         const float QUIET_ENTER_DPS   = 0.10f;
         const float QUIET_EXIT_DPS    = 0.20f;
         const uint16_t QUIET_WINDOW   = 100;
@@ -449,7 +454,7 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
             m_quiet_sum_z += corrected_gz_lsb;
             m_quiet_count++;
             if (m_quiet_count >= QUIET_WINDOW) {
-                float inv = 1.0f / ((float)m_quiet_count * 131.0f);
+                float inv = 1.0f / ((float)m_quiet_count * GYRO_LSB_PER_DPS);
                 float mean_x = m_quiet_sum_x * inv;
                 float mean_y = m_quiet_sum_y * inv;
                 float mean_z = m_quiet_sum_z * inv;
@@ -641,7 +646,7 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
         diag.raw_temp = temp_raw;
         diag.max_abs_raw_gyr_z = m_diag_max_abs_raw_gyr_z;
         diag.accel_norm_mg = (uint16_t)(acc_norm * 1000.0f + 0.5f);
-        diag.full_scale_dps = 250U;
+        diag.full_scale_dps = GYRO_FULL_SCALE_DPS;
         diag.filter_mode = (uint8_t)filter_mode;
         diag.still = is_still;
 
@@ -664,7 +669,7 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
  *
  * @note   流程:
  *         1) I2C 总线初始化 + 死锁恢复
- *         2) 寄存器配置 (采样率 1kHz, 量程 ±250°/s + ±2g)
+ *         2) 寄存器配置 (采样率 1kHz, 量程 ±500°/s + ±2g)
  *         3) WHO_AM_I 校验 (期望 0x12)
  *         4) 三轴陀螺软校准 (256×10ms ≈ 2.56s)
  *         5) 清 INT 状态残留, 标记就绪

@@ -121,8 +121,8 @@ def summarize(frames: list[dict[str, int]], elapsed: float, output: Path) -> Non
         f"app={last.get('ay', 0) / 10.0:.1f}"
     )
 
-    if last.get("clip", 0) > first.get("clip", 0) or max_raw >= 32700:
-        print("结论提示：检测到 ±250°/s 量程饱和，应优先切换到 ±500/±1000°/s。")
+    if last.get("clip", 0) > first.get("clip", 0) or max_raw >= 32000:
+        print("结论提示：检测到接近满量程的样本，当前量程峰值余量不足。")
 
 
 def main() -> int:
