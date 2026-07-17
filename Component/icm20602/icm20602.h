@@ -40,6 +40,43 @@ typedef struct {
 } icm_attitude_t;
 
 /**
+ * @brief yaw 解算 A/B 调试模式。
+ * @note  默认保持历史完整 Mahony 三轴反馈；NO_Z_ACCEL 用于验证车辆运动时
+ *        加速度误差经 Z 轴反馈注入 yaw 的影响。
+ */
+typedef enum {
+    ICM20602_FILTER_LEGACY = 0,
+    ICM20602_FILTER_NO_Z_ACCEL = 1
+} icm20602_filter_mode_t;
+
+/**
+ * @brief ICM20602 只读诊断快照，全部使用整数缩放以避免串口浮点格式化。
+ */
+typedef struct {
+    uint32_t sequence;                 /**< 快照序号 */
+    uint32_t sample_count;             /**< 已完成解算帧数 */
+    uint32_t dt_fallback_count;        /**< dt 异常回退 1ms 次数 */
+    uint32_t saturation_count;         /**< |raw_gyr_z| >= 32700 次数 */
+    uint32_t dt_measured_us;           /**< 本帧测得采样间隔 (us) */
+    uint32_t dt_used_us;               /**< 本帧实际积分间隔 (us) */
+    int32_t corrected_gz_mdps;         /**< 零偏/比例修正后 Z 角速度 (0.001°/s) */
+    int32_t feedback_gz_mdps;          /**< Mahony 反馈后 Z 角速度 (0.001°/s) */
+    int32_t gyro_zero_z_milli_lsb;     /**< 当前 Z 零偏 (0.001 LSB) */
+    int32_t raw_gyro_angle_deg10;      /**< ZRU 约束的原始陀螺累计角 (0.1°，不回绕) */
+    int32_t mahony_angle_deg10;        /**< Mahony raw yaw 解卷绕累计角 (0.1°) */
+    int32_t sensor_yaw_deg10;          /**< held-yaw 处理后的传感器 yaw (0.1°) */
+    int32_t halfez_u6;                 /**< Mahony Z 轴重力误差 ×1e6 */
+    int32_t integral_fbz_urad_s;       /**< Z 轴积分反馈 (1e-6 rad/s) */
+    int16_t raw_gyr_z;                 /**< 原始 Z 轴陀螺 LSB */
+    int16_t raw_temp;                  /**< 原始温度寄存器值 */
+    uint16_t max_abs_raw_gyr_z;        /**< 复位统计以来最大 |raw_gyr_z| */
+    uint16_t accel_norm_mg;            /**< 加速度模长 (mg) */
+    uint16_t full_scale_dps;           /**< 当前陀螺满量程 (°/s) */
+    uint8_t filter_mode;               /**< icm20602_filter_mode_t */
+    bool still;                        /**< ZRU 判定静止 */
+} icm20602_diag_t;
+
+/**
  * @brief  初始化 ICM20602 (寄存器配置 + Z 轴陀螺软校准)
  * @return 0=成功, 非0=失败 (I2C 通信异常 / WHO_AM_I 不匹配)
  * @note   耗时约 1.2s (主要耗时在 Z 轴软校准 100×10ms 采样)
@@ -52,6 +89,16 @@ int icm20602_init(void);
  * @return 1=就绪, 0=未就绪
  */
 int icm20602_is_ready(void);
+
+/** 获取最新诊断快照。false 表示参数无效或尚无解算样本。 */
+bool icm20602_get_diagnostics(icm20602_diag_t *out);
+
+/** 清除诊断累计角、最大值及错误计数，不改变姿态解算状态。 */
+void icm20602_reset_diagnostics(void);
+
+/** 设置/读取 yaw 解算 A/B 调试模式。 */
+bool icm20602_set_filter_mode(icm20602_filter_mode_t mode);
+icm20602_filter_mode_t icm20602_get_filter_mode(void);
 
 /**
  * @brief  读取 6 轴原始数据 + Mahony 四元数解算 → pitch/roll/yaw

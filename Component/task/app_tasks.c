@@ -32,10 +32,12 @@
 #include "oled/oled.h"
 #include "icm20602/icm20602.h"
 #include "encoder/encoder.h"
+#include "tb6612/tb6612.h"
 #include "service/speed_service.h"
 #include "common/i2c_bus.h"     /* i2c0_irq_handler (I2C 异步读中断) */
 #include "service/attitude_service.h"
 #include "service/yaw_loop_service.h"
+#include "service/gyro_debug_service.h"
 #include "common/util.h"
 #include <stdint.h>
 #include <stdbool.h>
@@ -46,6 +48,7 @@
 static TaskHandle_t g_attitude_task_handle = NULL;   /* ICM20602/I2C 完成通知 */
 static TaskHandle_t g_yaw_loop_task_handle = NULL;    /* TIMER_0 10ms 节拍通知 */
 static TaskHandle_t g_speed_loop_task_handle = NULL;  /* 由 yaw_loop_task 通知 */
+static volatile bool g_estop_latched = false;         /* 调试急停锁存 */
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  对外控制 API：转发到 service 层，不启用 yaw 专用低速前馈。
@@ -61,6 +64,9 @@ static TaskHandle_t g_speed_loop_task_handle = NULL;  /* 由 yaw_loop_task 通�
  */
 bool app_tasks_set_wheel_speed_target(int32_t left_rpm, int32_t right_rpm)
 {
+    if (g_estop_latched) {
+        return false;
+    }
     return speed_service_set_target(left_rpm, right_rpm);
 }
 
@@ -72,7 +78,38 @@ bool app_tasks_set_wheel_speed_target(int32_t left_rpm, int32_t right_rpm)
  */
 bool app_tasks_set_yaw_target(int32_t base_speed_rpm, int32_t target_yaw_deg10)
 {
+    if (g_estop_latched) {
+        return false;
+    }
     return yaw_loop_service_set_target(base_speed_rpm, target_yaw_deg10);
+}
+
+void app_tasks_estop(void)
+{
+    g_estop_latched = true;
+    (void)yaw_loop_service_disable();
+    (void)speed_service_set_target(0, 0);
+    tb6612_brake();
+}
+
+void app_tasks_clear_estop(void)
+{
+    (void)yaw_loop_service_disable();
+    (void)speed_service_set_target(0, 0);
+    tb6612_brake();
+    g_estop_latched = false;
+}
+
+void app_tasks_stop_yaw(void)
+{
+    (void)yaw_loop_service_disable();
+    (void)speed_service_set_target(0, 0);
+    tb6612_brake();
+}
+
+bool app_tasks_is_estop_latched(void)
+{
+    return g_estop_latched;
 }
 
 /**
@@ -275,7 +312,11 @@ static void yaw_loop_task(void *pvParameters)
 
         if (control_ran) {
             app_yaw_status_t yaw = {0};
-            if (yaw_loop_service_get_status(&yaw) && yaw.enabled) {
+            if (g_estop_latched) {
+                /* 急停优先级最高，阻止 yaw 环重新下发旧目标。 */
+                (void)speed_service_set_target(0, 0);
+                tb6612_brake();
+            } else if (yaw_loop_service_get_status(&yaw) && yaw.enabled) {
                 if (!yaw.attitude_valid) {
                     /* 姿态失效（MPU 未稳定或通信丢失）：安全停车 */
                     (void)speed_service_set_target(0, 0);
@@ -479,9 +520,8 @@ void app_tasks_start(void)
         while (1) {}
     }
 
-    /* 创建全部 6 个 FreeRTOS 任务。
-     * 优先级：数值越大优先级越高。
-     * 栈大小（字）：按实际调用栈占用预留余量，值由压力测试确定。 */
+    /* 创建生产任务和陀螺仪诊断分支的 UART 命令/遥测任务。
+     * 优先级：数值越大优先级越高；调试任务保持最低优先级。 */
     xTaskCreate(led_task,        "LED",      128, NULL, 1, NULL);
     xTaskCreate(attitude_task,   "MPU",      512, NULL, 2,
                 &g_attitude_task_handle);
@@ -491,6 +531,8 @@ void app_tasks_start(void)
                 &g_speed_loop_task_handle);
     xTaskCreate(yaw_key_task,    "YAW_KEY",  192, NULL, 2, NULL);
     xTaskCreate(oled_task,       "OLED",     512, NULL, 1, NULL);
+    xTaskCreate(gyro_debug_command_task, "GYRO_CMD", 320, NULL, 1, NULL);
+    xTaskCreate(gyro_debug_telemetry_task, "GYRO_TEL", 512, NULL, 1, NULL);
 
     vTaskStartScheduler();
     /* 调度器启动失败才会走到这里 */
@@ -547,7 +589,11 @@ void I2C_0_INST_IRQHandler(void)
 
     i2c0_irq_handler();
 
-    if (icm20602_async_is_complete() && g_attitude_task_handle != NULL) {
+    /* 成功与错误都唤醒任务：成功帧解算，错误帧立即进入下一次读取，
+     * 不必等待 2ms 超时保护。 */
+    i2c0_async_status_t status = i2c0_async_get_status();
+    if ((status == I2C0_ASYNC_RX_COMPLETE || status == I2C0_ASYNC_ERROR) &&
+        g_attitude_task_handle != NULL) {
         vTaskNotifyGiveFromISR(g_attitude_task_handle,
                                &xHigherPriorityTaskWoken);
     }

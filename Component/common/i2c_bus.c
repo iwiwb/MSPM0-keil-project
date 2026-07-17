@@ -245,6 +245,10 @@ static volatile i2c0_async_status_t g_async_status = I2C0_ASYNC_IDLE;
 static volatile uint8_t *g_async_buf = NULL;      /* 接收缓冲区 */
 static volatile uint16_t g_async_len = 0;          /* 期望读取字节数 */
 static volatile uint16_t g_async_rx_count = 0;     /* 已接收字节数 */
+static volatile uint32_t g_async_start_reject_count = 0;
+static volatile uint32_t g_async_complete_count = 0;
+static volatile uint32_t g_async_error_count = 0;
+static volatile uint32_t g_async_short_read_count = 0;
 
 int i2c0_read_async(uint8_t slave_addr,
                     uint8_t reg_addr,
@@ -252,14 +256,17 @@ int i2c0_read_async(uint8_t slave_addr,
                     uint8_t *data)
 {
     if (length == 0U || data == NULL) {
+        g_async_start_reject_count++;
         return -1;
     }
     if (g_async_status == I2C0_ASYNC_RX_STARTED) {
+        g_async_start_reject_count++;
         return -1;   /* 上一次未完成, 拒绝重入 */
     }
     /* 异步读不用 i2c0_wait_idle (它超时会调 sda_unlock→i2c0_init 清 IMASK)。
      * 仅非阻塞检查空闲; 忙则返回 -1 让调用方下帧重试。 */
     if (!(DL_I2C_getControllerStatus(I2C_0_INST) & DL_I2C_CONTROLLER_STATUS_IDLE)) {
+        g_async_start_reject_count++;
         return -1;
     }
 
@@ -301,6 +308,39 @@ i2c0_async_status_t i2c0_async_get_status(void)
     return g_async_status;
 }
 
+bool i2c0_async_get_stats(i2c0_async_stats_t *out)
+{
+    uint32_t primask;
+
+    if (out == NULL) {
+        return false;
+    }
+
+    primask = __get_PRIMASK();
+    __disable_irq();
+    out->start_reject_count = g_async_start_reject_count;
+    out->complete_count = g_async_complete_count;
+    out->error_count = g_async_error_count;
+    out->short_read_count = g_async_short_read_count;
+    if (primask == 0U) {
+        __enable_irq();
+    }
+    return true;
+}
+
+void i2c0_async_reset_stats(void)
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    g_async_start_reject_count = 0U;
+    g_async_complete_count = 0U;
+    g_async_error_count = 0U;
+    g_async_short_read_count = 0U;
+    if (primask == 0U) {
+        __enable_irq();
+    }
+}
+
 void i2c0_enable_int(void)
 {
     NVIC_ClearPendingIRQ(I2C_0_INST_INT_IRQN);
@@ -335,7 +375,15 @@ void i2c0_irq_handler(void)
                 g_async_buf[g_async_rx_count++] = DL_I2C_receiveControllerData(I2C_0_INST);
             }
             I2C_0_INST->MASTER.MCTR = 0U;
-            g_async_status = I2C0_ASYNC_RX_COMPLETE;
+            if (g_async_rx_count == g_async_len) {
+                g_async_status = I2C0_ASYNC_RX_COMPLETE;
+                g_async_complete_count++;
+            } else {
+                /* 禁止把短读缓冲区送入姿态解算，避免旧字节制造随机角速度。 */
+                g_async_status = I2C0_ASYNC_ERROR;
+                g_async_short_read_count++;
+                g_async_error_count++;
+            }
             break;
 
         case DL_I2C_IIDX_CONTROLLER_RXFIFO_TRIGGER:
@@ -353,6 +401,7 @@ void i2c0_irq_handler(void)
         case DL_I2C_IIDX_CONTROLLER_ARBITRATION_LOST:
             I2C_0_INST->MASTER.MCTR = 0U;
             g_async_status = I2C0_ASYNC_ERROR;
+            g_async_error_count++;
             break;
 
         case DL_I2C_IIDX_CONTROLLER_TX_DONE:

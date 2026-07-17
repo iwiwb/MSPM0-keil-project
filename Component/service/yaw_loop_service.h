@@ -74,6 +74,9 @@ bool yaw_loop_service_step_10ms(void);
 bool yaw_loop_service_set_target(int32_t base_speed_rpm,
                                  int32_t target_yaw_deg10);
 
+/** 禁用 yaw 闭环并清零目标/PID；用于 STOP/ESTOP，解除后不会恢复旧目标。 */
+bool yaw_loop_service_disable(void);
+
 /**
  * @brief  只读取出最新 yaw 状态快照。
  * @param  out  [out] yaw 状态（非空）

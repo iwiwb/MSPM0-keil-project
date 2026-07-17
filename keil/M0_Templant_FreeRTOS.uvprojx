@@ -649,6 +649,16 @@
               <FileType>5</FileType>
               <FilePath>../Component/service/speed_service.h</FilePath>
             </File>
+            <File>
+              <FileName>gyro_debug_service.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Component/service/gyro_debug_service.c</FilePath>
+            </File>
+            <File>
+              <FileName>gyro_debug_service.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../Component/service/gyro_debug_service.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>

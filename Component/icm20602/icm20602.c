@@ -154,6 +154,19 @@ static bool m_yaw_holding = false;
 /** @brief 上次单调 cycle 时间戳；FreeRTOS tick + SysTick->VAL 组合。 */
 static uint32_t m_last_cycle_stamp = 0;
 
+/* 调试分支诊断状态：默认不改变历史解算行为。 */
+static volatile icm20602_filter_mode_t m_filter_mode = ICM20602_FILTER_LEGACY;
+static icm20602_diag_t m_diag;
+static uint32_t m_diag_sequence = 0;
+static uint32_t m_diag_sample_count = 0;
+static uint32_t m_diag_dt_fallback_count = 0;
+static uint32_t m_diag_saturation_count = 0;
+static uint16_t m_diag_max_abs_raw_gyr_z = 0;
+static float m_diag_raw_gyro_angle_deg = 0.0f;
+static float m_diag_mahony_angle_deg = 0.0f;
+static float m_diag_last_raw_yaw = 0.0f;
+static bool m_diag_last_raw_yaw_valid = false;
+
 /** @brief 陀螺量程换算系数: ±250°/s → (250/32768)*(π/180) ≈ 0.000133 */
 #define GYRO_SCALE_250       0.000133f
 
@@ -291,22 +304,39 @@ static float wrap_angle_deg(float angle)
     return angle;
 }
 
+static int32_t float_to_scaled_i32(float value, float scale)
+{
+    float scaled = value * scale;
+    return (scaled >= 0.0f) ? (int32_t)(scaled + 0.5f)
+                            : (int32_t)(scaled - 0.5f);
+}
+
 static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
 {
     int16_t acc_x, acc_y, acc_z;
+    int16_t temp_raw;
     int16_t gyr_x, gyr_y, gyr_z;
     float ax, ay, az, gx, gy, gz;
+    float base_gz;
+    float acc_norm = 1.0f;
     float recipNorm;
     float qDot1, qDot2, qDot3, qDot4;
     float twoKp, twoKi;
     float halfex = 0.0f, halfey = 0.0f, halfez = 0.0f;
     float dt;
+    uint32_t dt_measured_us = 1000U;
+    bool dt_fallback = false;
     bool is_still = false;
+    icm20602_filter_mode_t filter_mode;
+
+    taskENTER_CRITICAL();
+    filter_mode = m_filter_mode;
+    taskEXIT_CRITICAL();
 
     acc_x = ((int16_t)buf[0]  << 8) | buf[1];
     acc_y = ((int16_t)buf[2]  << 8) | buf[3];
     acc_z = ((int16_t)buf[4]  << 8) | buf[5];
-    /* buf[6..7] = 温度, 跳过 */
+    temp_raw = ((int16_t)buf[6] << 8) | buf[7];
     gyr_x = ((int16_t)buf[8]  << 8) | buf[9];
     gyr_y = ((int16_t)buf[10] << 8) | buf[11];
     gyr_z = ((int16_t)buf[12] << 8) | buf[13];
@@ -330,8 +360,11 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
     } else {
         uint32_t delta_cycles = cycle_stamp - m_last_cycle_stamp;
         dt = (float)delta_cycles / (float)CPUCLK_FREQ;
+        dt_measured_us = (uint32_t)(dt * 1000000.0f + 0.5f);
         if (dt < 0.0002f || dt > 0.005f) {
             dt = MAHONY_DT_DEFAULT;
+            dt_fallback = true;
+            m_diag_dt_fallback_count++;
         }
     }
     m_last_cycle_stamp = cycle_stamp;
@@ -348,17 +381,27 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
     gy = ((float)gyr_y - gyro_zero_y) * GYRO_SCALE_250;
     gz = corrected_gz_lsb *
          ((corrected_gz_lsb >= 0.0f) ? GYRO_SCALE_Z_POS : GYRO_SCALE_Z_NEG);
+    base_gz = gz;
 
-    /* ── 动态 Kp/Ki: 剧烈运动 (|a|>1.2g) 时增大增益 ── */
+    /* 统计 ±250°/s 量程饱和。阈值留 68 LSB 余量，避免只在精确端点才计数。 */
     {
-        float absAcc = sqrtf(ax * ax + ay * ay + az * az);
-        if (absAcc > 1.2f) {
-            twoKp = 30.0f;
-            twoKi = 0.1f;
-        } else {
-            twoKp = 20.0f;
-            twoKi = 0.05f;
+        int32_t abs_raw_gz = (gyr_z < 0) ? -(int32_t)gyr_z : (int32_t)gyr_z;
+        if ((uint32_t)abs_raw_gz > m_diag_max_abs_raw_gyr_z) {
+            m_diag_max_abs_raw_gyr_z = (uint16_t)abs_raw_gz;
         }
+        if (abs_raw_gz >= 32700) {
+            m_diag_saturation_count++;
+        }
+    }
+
+    /* ── 动态 Kp/Ki: 保留历史行为供基线测试 ── */
+    acc_norm = sqrtf(ax * ax + ay * ay + az * az);
+    if (acc_norm > 1.2f) {
+        twoKp = 30.0f;
+        twoKi = 0.1f;
+    } else {
+        twoKp = 20.0f;
+        twoKi = 0.05f;
     }
 
     /* ── ZRU: 三轴静止零角速度更新 ──
@@ -462,6 +505,12 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
         }
     }
 
+    /* 独立累计零偏/比例修正后的 Z 轴角度，供闭合误差与 Mahony 输出对照。
+     * ZRU 确认静止后不再累计，避免静止残余噪声掩盖运动误差。 */
+    if (!is_still) {
+        m_diag_raw_gyro_angle_deg += base_gz * dt * 57.29578f;
+    }
+
     /* ── 加速度归一化 ── */
     recipNorm = 1.0f / sqrtf(ax * ax + ay * ay + az * az);
     if (isnan(recipNorm) || isinf(recipNorm) || recipNorm == 0.0f) {
@@ -492,20 +541,26 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
         if (twoKi > 0.0f) {
             m_integralFBx += twoKi * halfex * dt;
             m_integralFBy += twoKi * halfey * dt;
-            m_integralFBz += twoKi * halfez * dt;
             gx += m_integralFBx;
             gy += m_integralFBy;
-            gz += m_integralFBz;
+
+            if (filter_mode == ICM20602_FILTER_LEGACY) {
+                m_integralFBz += twoKi * halfez * dt;
+                gz += m_integralFBz;
+            } else {
+                /* A/B 模式：禁止加速度误差经 Z 轴 PI 注入 yaw。 */
+                m_integralFBz = 0.0f;
+            }
         } else {
             m_integralFBx = 0.0f;
             m_integralFBy = 0.0f;
             m_integralFBz = 0.0f;
         }
-        /* 完整三轴反馈用于任意姿态下的重力对齐；静止 yaw 漂移由
-         * ZRU + held-yaw offset 抑制，而不是破坏 Mahony 误差向量。 */
         gx += twoKp * halfex;
         gy += twoKp * halfey;
-        gz += twoKp * halfez;
+        if (filter_mode == ICM20602_FILTER_LEGACY) {
+            gz += twoKp * halfez;
+        }
     }
 
     /* ── 标准 Mahony：用完成 PI 反馈后的角速度计算四元数微分 ──
@@ -542,6 +597,15 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
 
     float raw_yaw = atan2f(2.0f * (q_w * q_z + q_x * q_y),
                            1.0f - 2.0f * (q_y * q_y + q_z * q_z)) * 57.29578f;
+
+    /* 解卷绕 Mahony 原始 yaw，避免 ±180° 回绕掩盖多圈累计误差。 */
+    if (m_diag_last_raw_yaw_valid) {
+        m_diag_mahony_angle_deg += wrap_angle_deg(raw_yaw - m_diag_last_raw_yaw);
+    } else {
+        m_diag_last_raw_yaw_valid = true;
+    }
+    m_diag_last_raw_yaw = raw_yaw;
+
     if (is_still) {
         if (!m_yaw_holding) {
             m_held_yaw = wrap_angle_deg(raw_yaw + m_yaw_offset);
@@ -555,6 +619,38 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
         out->yaw = wrap_angle_deg(raw_yaw + m_yaw_offset);
     }
 
+    /* 发布整数缩放诊断快照；临界区只覆盖结构体复制，不包围浮点解算。 */
+    {
+        icm20602_diag_t diag = {0};
+        m_diag_sample_count++;
+        diag.sequence = ++m_diag_sequence;
+        diag.sample_count = m_diag_sample_count;
+        diag.dt_fallback_count = m_diag_dt_fallback_count;
+        diag.saturation_count = m_diag_saturation_count;
+        diag.dt_measured_us = dt_measured_us;
+        diag.dt_used_us = (uint32_t)(dt * 1000000.0f + 0.5f);
+        diag.corrected_gz_mdps = float_to_scaled_i32(base_gz * 57.29578f, 1000.0f);
+        diag.feedback_gz_mdps = float_to_scaled_i32(gz * 57.29578f, 1000.0f);
+        diag.gyro_zero_z_milli_lsb = float_to_scaled_i32(gyro_zero_z, 1000.0f);
+        diag.raw_gyro_angle_deg10 = float_to_scaled_i32(m_diag_raw_gyro_angle_deg, 10.0f);
+        diag.mahony_angle_deg10 = float_to_scaled_i32(m_diag_mahony_angle_deg, 10.0f);
+        diag.sensor_yaw_deg10 = float_to_scaled_i32(out->yaw, 10.0f);
+        diag.halfez_u6 = float_to_scaled_i32(halfez, 1000000.0f);
+        diag.integral_fbz_urad_s = float_to_scaled_i32(m_integralFBz, 1000000.0f);
+        diag.raw_gyr_z = gyr_z;
+        diag.raw_temp = temp_raw;
+        diag.max_abs_raw_gyr_z = m_diag_max_abs_raw_gyr_z;
+        diag.accel_norm_mg = (uint16_t)(acc_norm * 1000.0f + 0.5f);
+        diag.full_scale_dps = 250U;
+        diag.filter_mode = (uint8_t)filter_mode;
+        diag.still = is_still;
+
+        taskENTER_CRITICAL();
+        m_diag = diag;
+        taskEXIT_CRITICAL();
+    }
+
+    (void)dt_fallback; /* 具体次数已累计到诊断快照。 */
     return 0;
 }
 
@@ -609,6 +705,58 @@ int icm20602_init(void)
 int icm20602_is_ready(void)
 {
     return g_icm20602_ready;
+}
+
+bool icm20602_get_diagnostics(icm20602_diag_t *out)
+{
+    if (out == NULL || m_diag_sample_count == 0U) {
+        return false;
+    }
+
+    taskENTER_CRITICAL();
+    *out = m_diag;
+    taskEXIT_CRITICAL();
+    return true;
+}
+
+void icm20602_reset_diagnostics(void)
+{
+    taskENTER_CRITICAL();
+    m_diag_sequence = 0U;
+    m_diag_sample_count = 0U;
+    m_diag_dt_fallback_count = 0U;
+    m_diag_saturation_count = 0U;
+    m_diag_max_abs_raw_gyr_z = 0U;
+    m_diag_raw_gyro_angle_deg = 0.0f;
+    m_diag_mahony_angle_deg = 0.0f;
+    m_diag_last_raw_yaw = 0.0f;
+    m_diag_last_raw_yaw_valid = false;
+    {
+        icm20602_diag_t empty = {0};
+        m_diag = empty;
+    }
+    taskEXIT_CRITICAL();
+}
+
+bool icm20602_set_filter_mode(icm20602_filter_mode_t mode)
+{
+    if (mode != ICM20602_FILTER_LEGACY &&
+        mode != ICM20602_FILTER_NO_Z_ACCEL) {
+        return false;
+    }
+
+    taskENTER_CRITICAL();
+    m_filter_mode = mode;
+    if (mode == ICM20602_FILTER_NO_Z_ACCEL) {
+        m_integralFBz = 0.0f;
+    }
+    taskEXIT_CRITICAL();
+    return true;
+}
+
+icm20602_filter_mode_t icm20602_get_filter_mode(void)
+{
+    return m_filter_mode;
 }
 
 int icm20602_get_attitude(icm_attitude_t *out)
