@@ -39,7 +39,7 @@
 #define SPEED_RAMP_STEP_RPM              100   /* 目标斜坡步长：每 50ms 最多变化 100 RPM */
 
 /* 低速前馈参数（克服静摩擦） */
-#define SPEED_START_FF_PWM               30    /* 最大前馈 PWM 值 */
+#define SPEED_START_FF_PWM               16    /* yaw 低速启动前馈，实车平顺版 */
 #define SPEED_START_FF_SETPOINT_RPM      90    /* 设定点超过此值不启用前馈（高速时不需要） */
 #define SPEED_START_FF_ERR_RPM           2     /* 误差小于此值不启用前馈（已接近目标） */
 #define SPEED_START_FF_MIN_SETPOINT_RPM  4     /* 设定点低于此值不启用前馈（过小） */

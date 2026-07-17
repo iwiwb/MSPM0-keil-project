@@ -106,7 +106,7 @@ bool app_tasks_set_wheel_speed_target(int32_t left_rpm, int32_t right_rpm);
  * @param  base_speed_rpm   基准前进速度 (RPM)，差速转向时作为中值
  * @param  target_yaw_deg10 目标偏航角 ×10（例：45°=450），自动归一化到 ±180°
  * @return true=目标已写入队列
- * @note   yaw 环内部 50ms 执行一次，目标斜坡 15°/s 平滑过渡。
+ * @note   yaw 环内部 50ms 执行一次，默认目标斜坡上限为 320°/s。
  *         调用后可用 wait_yaw_settled() 等待到位完成。
  */
 bool app_tasks_set_yaw_target(int32_t base_speed_rpm, int32_t target_yaw_deg10);
