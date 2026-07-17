@@ -12,7 +12,8 @@
  *   ── 芯片说明 ──
  *   ICM20602 是 InvenSense 6 轴 IMU (3 轴陀螺 + 3 轴加速度), 无内置 DMP。
  *   寄存器布局与 MPU6050 高度兼容, WHO_AM_I=0x12, 默认 I2C 地址 0x69。
- *   yaw 角需 MCU 端软件解算 (本驱动用 Mahony 四元数互补滤波)。
+ *   pitch/roll 使用 Mahony 四元数互补滤波；yaw 面向水平两轮车，独立积分
+ *   ZRU 零偏修正后的 Z 轴角速度，避免线加速度反馈耦合。
  *
  *   ── 使用说明 ──
  *   @code
@@ -40,9 +41,9 @@ typedef struct {
 } icm_attitude_t;
 
 /**
- * @brief  初始化 ICM20602 (寄存器配置 + Z 轴陀螺软校准)
+ * @brief  初始化 ICM20602 (寄存器配置 + 三轴陀螺软校准)
  * @return 0=成功, 非0=失败 (I2C 通信异常 / WHO_AM_I 不匹配)
- * @note   耗时约 1.2s (主要耗时在 Z 轴软校准 100×10ms 采样)
+ * @note   耗时约 2.9s (主要耗时在三轴软校准 256×10ms 采样)
  *         需先调用 SYSCFG_DL_init(); INT 使能可选 (轮询模式下不需要)
  */
 int icm20602_init(void);
@@ -57,8 +58,8 @@ int icm20602_is_ready(void);
  * @brief  读取 6 轴原始数据 + Mahony 四元数解算 → pitch/roll/yaw
  * @param  out  姿态输出指针 (成功时填充, 单位: °)
  * @return 0=成功, -1=I2C 读取失败, -2=未就绪
- * @note   建议以固定周期 (10ms/100Hz) 调用。内部用 get_time_ms() 计算
- *         真实 dt 做积分, 避免轮询周期不准导致 yaw 比例失真。
+ * @note   支持同步低频读取；生产任务使用约1kHz异步I2C读取。内部组合
+ *         FreeRTOS tick 与 SysTick 计算真实 dt，避免调度抖动导致比例失真。
  *         内部突发读 14 字节 (0x3B..0x48: AccXYZ + Temp + GyroXYZ)。
  */
 int icm20602_get_attitude(icm_attitude_t *out);
