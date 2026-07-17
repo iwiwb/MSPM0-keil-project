@@ -37,18 +37,14 @@ yaw 输出限幅 = 180 RPM
 - `Component/control/speed_loop_core.c`
 - `Component/pid/pid.c`
 
-## 自动化调试设施
+## 调试阶段设施（生产版已清理）
 
-- UART 在线命令：`PIDY/OUTY/MINY/DBY/REY/IZONEY/ILIMY/ZONEY/RECY/RAMPY/CAPY/ABY/FFS`。
-- 安全命令：`START/STOP/CLR/ESTOP`，ESTOP 锁存后按键目标也会被拒绝。
-- 遥测包含最终目标、内部斜坡目标、控制误差、derr、恢复补偿、硬制动标志、轮速目标/设定点/实测值和 PWM。
-- 无线串口会拼接或丢失长行，固件改为紧凑单行格式，并在帧首尾重复序号；脚本只接受首尾序号一致的完整帧。
+调试阶段曾加入 UART 在线参数、分层遥测、ESTOP 和 Python 阶跃分析脚本，
+用于逐层确认外环输出、轮速目标、实测轮速及 PWM。无线串口长行存在丢字节，
+因此调试遥测使用过紧凑帧和首尾序号校验。
 
-脚本：
-
-- `scripts/yaw_step_autotune.py`：串口阶跃、候选参数对比、指标计算、CSV 保存。
-- `scripts/yaw_button_watch.py`：监听物理按键目标变化并切片分析。
-- `scripts/serial_send_cmd.py`：发送 STOP/ESTOP/单条在线命令。
+最终参数确认后，生产清理提交已删除 UART 命令解析、TEL 任务、临时 ESTOP、
+UART RX 读取接口、自动调参脚本和本地 CSV，仅保留控制算法修复与固化参数。
 
 ## 实测结论
 
@@ -59,11 +55,7 @@ yaw 输出限幅 = 180 RPM
 - 个别阶跃存在约 5° 左右超调，但用户主观确认速度与丝滑度满意；
 - 最终参数已写入源码默认值并通过 Keil 编译。
 
-代表性数据：
+## 合并策略
 
-- `artifacts/yaw_tuning/yaw_button_20260717_193054.csv`
-- `artifacts/yaw_tuning/yaw_step_20260717_192752.csv`
-
-## 分支状态
-
-当前保留 UART 命令、TEL 和 Python 脚本，属于调试版。尚未清理生产调试代码，也尚未合并回原功能分支；后续只有在明确要求合并时才执行 `git merge --no-ff`。
+调试成果先在 `yaw-step-debug-icm20602` 留存完整历史，再通过生产清理提交移除临时设施；
+最终使用 `git merge --no-ff` 合并回 `icm20602-replace-mpu6050`。

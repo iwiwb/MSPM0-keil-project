@@ -28,7 +28,6 @@
 #include "tb6612/tb6612.h"
 #include "FreeRTOS.h"
 #include "queue.h"
-#include "task.h"
 #include <stddef.h>
 
 /**
@@ -60,11 +59,6 @@ static void speed_service_publish_snapshot(void)
     state.right_rpm = output.right_rpm;
     state.left_target_rpm = output.left_target_rpm;
     state.right_target_rpm = output.right_target_rpm;
-    state.left_setpoint_rpm = output.left_setpoint_rpm;
-    state.right_setpoint_rpm = output.right_setpoint_rpm;
-    state.left_pwm = output.left_pwm;
-    state.right_pwm = output.right_pwm;
-    state.low_speed_ff_enable = g_low_speed_ff_enable;
     state.stopped = output.stopped;
     (void)xQueueOverwrite(g_speed_state_queue, &state);
 }
@@ -111,24 +105,6 @@ bool speed_service_set_target(int32_t left_rpm, int32_t right_rpm)
 {
     /* 应用层公开接口：默认关闭 yaw 专用低速前馈 */
     return speed_service_set_target_with_ff(left_rpm, right_rpm, false);
-}
-
-
-void speed_service_set_start_ff_pwm(int32_t pwm)
-{
-    taskENTER_CRITICAL();
-    speed_loop_core_set_start_ff_pwm(&g_speed_core, pwm);
-    taskEXIT_CRITICAL();
-}
-
-
-int32_t speed_service_get_start_ff_pwm(void)
-{
-    int32_t pwm;
-    taskENTER_CRITICAL();
-    pwm = speed_loop_core_get_start_ff_pwm(&g_speed_core);
-    taskEXIT_CRITICAL();
-    return pwm;
 }
 
 

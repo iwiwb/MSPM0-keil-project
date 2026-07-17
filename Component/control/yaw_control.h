@@ -42,36 +42,12 @@
  * app_tasks 胶水层读取这些输出字段后做差速换算和速度环下发，
  * yaw 算法模块本身不依赖外部调用方。*/
 typedef struct {
-    int32_t kp_milli;                    /**< 比例系数 ×1000 */
-    int32_t ki_milli;                    /**< 积分系数 ×1000 */
-    int32_t kd_milli;                    /**< 微分系数 ×1000 */
-    int32_t output_limit_rpm;             /**< yaw 输出绝对限幅 (RPM) */
-    int32_t dynamic_cap_base_rpm;         /**< 动态限幅基础值 (RPM) */
-    int32_t dynamic_cap_err_div;          /**< 动态限幅误差除数 */
-    int32_t min_turn_rpm;                 /**< 死区外最小恢复转向量 (RPM) */
-    int32_t deadband_deg10;               /**< 到位死区 (0.1°) */
-    int32_t reacquire_deg10;              /**< 到位后重捕获阈值 (0.1°) */
-    uint8_t reacquire_confirm_count;      /**< 重捕获连续确认周期数 */
-    int32_t integral_zone_deg10;          /**< 积分分离区 (0.1°) */
-    int32_t integral_limit_rpm;           /**< 积分贡献绝对限幅 (RPM) */
-    int32_t min_turn_zone_deg10;          /**< 小误差恢复曲线范围 (0.1°) */
-    int32_t recover_max_turn_rpm;         /**< 恢复曲线最大转向量 (RPM) */
-    int32_t target_ramp_step_deg10;       /**< 每 50ms 内部目标最大步长 (0.1°) */
-    int32_t approach_brake_zone_deg10;    /**< 接近制动生效区 (0.1°) */
-    int32_t approach_derr_deg10;          /**< 快速接近判定阈值 (0.1°/周期) */
-    bool approach_brake_enable;           /**< true=启用硬清零式接近制动 */
-} yaw_control_config_t;
-
-typedef struct {
     int32_t turn_rpm;              /**< yaw 输出差速修正量 (RPM) */
-    int32_t control_target_deg10;  /**< 目标斜坡后的内部目标 (deg10) */
     int32_t control_error_deg10;   /**< 参与控制的误差 (deg10) */
     int32_t derr_deg10;            /**< 本周期误差变化量 (deg10/50ms) */
-    int32_t dynamic_limit_rpm;     /**< 本周期动态输出限幅 (RPM) */
     bool settled;                  /**< true=已进入到位保持区 */
     bool speed_ff_enable;          /**< true=允许速度环启用低速前馈 */
-    bool approaching_close;        /**< true=接近目标且触发硬制动 */
-    bool static_boost_active;      /**< true=小误差恢复曲线接管输出 */
+    bool approaching_close;        /**< true=接近目标且误差快速变小（制动态） */
 } yaw_control_output_t;
 
 /**
@@ -82,7 +58,6 @@ typedef struct {
  */
 typedef struct {
     pid_pos_t pid;                       /**< 位置式 PID 实例（含 Kp/Ki/Kd/积分/输出） */
-    yaw_control_config_t config;         /**< 当前在线可调参数 */
     int32_t control_target_deg10;        /**< 斜坡后的内部目标角 ×10 */
     bool control_target_initialized;     /**< 内部目标是否已初始化为当前角度 */
     bool settled_latch;                  /**< 到位锁存标志 */
@@ -122,17 +97,6 @@ void yaw_control_init(yaw_control_t *control);
  * @note   通常在切换目标或 yaw 环 disable/enable 时调用。
  */
 void yaw_control_reset(yaw_control_t *control);
-
-/** @brief 获取编译期默认调参配置。 */
-void yaw_control_get_default_config(yaw_control_config_t *config);
-
-/** @brief 应用在线调参配置并复位 PID/到位状态。 */
-void yaw_control_set_config(yaw_control_t *control,
-                            const yaw_control_config_t *config);
-
-/** @brief 读取当前调参配置。 */
-void yaw_control_get_config(const yaw_control_t *control,
-                            yaw_control_config_t *config);
 
 /**
  * @brief  执行一次 yaw 角环计算（50ms 周期）。
