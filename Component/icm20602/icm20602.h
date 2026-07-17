@@ -41,8 +41,8 @@ typedef struct {
 
 /**
  * @brief yaw 解算 A/B 调试模式。
- * @note  默认保持历史完整 Mahony 三轴反馈；NO_Z_ACCEL 用于验证车辆运动时
- *        加速度误差经 Z 轴反馈注入 yaw 的影响。
+ * @note  当前默认 DIRECT_Z_YAW；LEGACY/NO_Z_ACCEL 保留用于对照车辆运动时
+ *        加速度误差经 Mahony 姿态反馈耦合进 yaw 的影响。
  */
 typedef enum {
     ICM20602_FILTER_LEGACY = 0,

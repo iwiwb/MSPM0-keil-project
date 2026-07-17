@@ -155,7 +155,7 @@ static bool m_yaw_holding = false;
 static uint32_t m_last_cycle_stamp = 0;
 
 /* 调试分支诊断状态：默认不改变历史解算行为。 */
-static volatile icm20602_filter_mode_t m_filter_mode = ICM20602_FILTER_LEGACY;
+static volatile icm20602_filter_mode_t m_filter_mode = ICM20602_FILTER_DIRECT_Z_YAW;
 static icm20602_diag_t m_diag;
 static uint32_t m_diag_sequence = 0;
 static uint32_t m_diag_sample_count = 0;
@@ -179,11 +179,12 @@ static bool m_diag_last_raw_yaw_valid = false;
 #define GYRO_SATURATION_LSB  32000
 
 /**
- * @brief Z 轴正负方向历史灵敏度系数。
- * @note  暂时保留用于量程 A/B；完成多速度回归后将改为比例+时间零偏模型。
+ * @brief Z 轴统一灵敏度系数。
+ * @note  旧正/负系数 1.006374/1.011994 把转动用时零偏混入方向比例，
+ *        4轮往返产生约5°物理闭合误差。用原始正反三圈数据联合回归：
+ *        2160 / (1073.16 + 1067.2) = 1.009176。
  */
-#define GYRO_SCALE_Z_NEG     (GYRO_SCALE_RAD * 1.011994f)
-#define GYRO_SCALE_Z_POS     (GYRO_SCALE_RAD * 1.006374f)
+#define GYRO_SCALE_Z         (GYRO_SCALE_RAD * 1.009176f)
 
 /** @brief 加速度归一化系数: ±2g → 1/16384 g/LSB */
 #define ACC_SCALE_2G     (1.0f / 16384.0f)
@@ -381,12 +382,11 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
     ax = (float)acc_x * ACC_SCALE_2G;
     ay = (float)acc_y * ACC_SCALE_2G;
     az = (float)acc_z * ACC_SCALE_2G;
-    /* 保留三轴零偏的小数部分；Z 轴使用正负方向独立标定比例。 */
+    /* 保留三轴零偏的小数部分；Z 轴使用正反方向统一比例。 */
     float corrected_gz_lsb = (float)gyr_z - gyro_zero_z;
     gx = ((float)gyr_x - gyro_zero_x) * GYRO_SCALE_RAD;
     gy = ((float)gyr_y - gyro_zero_y) * GYRO_SCALE_RAD;
-    gz = corrected_gz_lsb *
-         ((corrected_gz_lsb >= 0.0f) ? GYRO_SCALE_Z_POS : GYRO_SCALE_Z_NEG);
+    gz = corrected_gz_lsb * GYRO_SCALE_Z;
     base_gz = gz;
 
     /* 统计接近满量程的样本，阈值保留约 2.3% 峰值余量。 */
