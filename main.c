@@ -31,7 +31,6 @@
 #include "UART/uart2.h"          /* UART2 -> F32C 云台电机总线 (PA23/PA24) */
 #include "UART/uart3.h"          /* UART3 -> MaixCam 摄像头 (PB2/PB3) */
 #include "icm20602/icm20602.h"   /* ICM20602 6轴IMU (I2C0, Mahony软件解算) */
-#include "f32c/f32c.h"           /* F32C 无刷电机协议 (云台偏航+俯仰) */
 #include "task/app_tasks.h"      /* FreeRTOS 任务创建与启动 */
 
 /**
@@ -55,9 +54,9 @@ static void prvSetupHardware(void)
     led_init();       /* LED (PA22) 已由 SysConfig 初始化，此处留作扩展 */
     key_init();       /* 按键 (PB21) 初始化消抖状态 */
     uart0_init();     /* 调试串口: 创建收发队列/互斥锁，使能 RX 中断 */
-    uart2_init();     /* UART2 -> F32C 云台电机总线: 创建互斥锁/队列, 使能 RX 中断 */
+    uart2_init();     /* UART2 -> F32C: 创建发送互斥锁/RX队列，中断延后开启 */
     uart3_init();     /* UART3 -> MaixCam: 创建目标坐标队列, 使能 RX 中断 */
-    f32c_init();      /* F32C 云台: 使能偏航+俯仰两台电机, 选速度模式, 初始静止 */
+    /* F32C 初始化延后到 gimbal_task: 避免电机通信异常阻塞系统启动。 */
 }
 
 /**

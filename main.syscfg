@@ -175,25 +175,28 @@ UART1.rxPinConfig.$name        = "ti_driverlib_gpio_GPIOPinGeneric1";
 
 /* UART2 -> F32C 云台电机总线 (PA23 TX / PA24 RX, 115200 8N1)
  * 两台电机(偏航+俯仰)ID 寻址并联挂在此总线 */
-UART2.$name                    = "UART_2";
-UART2.enabledInterrupts        = ["RX"];
-UART2.targetBaudRate           = 115200;
-UART2.peripheral.$assign       = "UART2";
-UART2.peripheral.txPin.$assign = "PA23";
-UART2.peripheral.rxPin.$assign = "PA24";
-UART2.txPinConfig.$name        = "ti_driverlib_gpio_GPIOPinGeneric10";
-UART2.rxPinConfig.$name        = "ti_driverlib_gpio_GPIOPinGeneric11";
+UART2.$name                         = "UART_2";
+UART2.targetBaudRate                = 115200;
+UART2.peripheral.$assign            = "UART2";
+UART2.peripheral.txPin.$assign      = "PA23";
+UART2.peripheral.rxPin.$assign      = "PA24";
+UART2.txPinConfig.$name             = "ti_driverlib_gpio_GPIOPinGeneric10";
+UART2.rxPinConfig.$name             = "ti_driverlib_gpio_GPIOPinGeneric11";
+UART2.rxPinConfig.enableConfig      = true;
+UART2.rxPinConfig.internalResistor  = "PULL_UP";
 
 /* UART3 -> MaixCam 摄像头 (PB2 TX / PB3 RX, 115200 8N1)
  * 接收帧 0xFE xH xL yH yL 0xFD, 坐标范围 320x240 */
-UART3.$name                    = "UART_3";
-UART3.enabledInterrupts        = ["RX"];
-UART3.targetBaudRate           = 115200;
-UART3.peripheral.$assign       = "UART3";
-UART3.peripheral.txPin.$assign = "PB2";
-UART3.peripheral.rxPin.$assign = "PB3";
-UART3.txPinConfig.$name        = "ti_driverlib_gpio_GPIOPinGeneric12";
-UART3.rxPinConfig.$name        = "ti_driverlib_gpio_GPIOPinGeneric13";
+UART3.$name                         = "UART_3";
+UART3.enabledInterrupts             = ["RX"];
+UART3.targetBaudRate                = 115200;
+UART3.peripheral.$assign            = "UART3";
+UART3.peripheral.txPin.$assign      = "PB2";
+UART3.peripheral.rxPin.$assign      = "PB3";
+UART3.txPinConfig.$name             = "ti_driverlib_gpio_GPIOPinGeneric12";
+UART3.rxPinConfig.$name             = "ti_driverlib_gpio_GPIOPinGeneric13";
+UART3.rxPinConfig.enableConfig      = true;
+UART3.rxPinConfig.internalResistor  = "PULL_UP";
 
 /**
  * Pinmux solution for unlocked pins/peripherals. This ensures that minor changes to the automatic solver in a future

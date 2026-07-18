@@ -71,6 +71,12 @@ void gimbal_control_reset(gimbal_control_t *c)
     pid_pos_reset(&c->tilt_pid);
 }
 
+void gimbal_control_reset_tilt(gimbal_control_t *c)
+{
+    if (c == NULL) return;
+    pid_pos_reset(&c->tilt_pid);
+}
+
 void gimbal_control_update(gimbal_control_t *c,
                            bool target_valid, uint16_t target_x, uint16_t target_y,
                            bool attitude_valid, int16_t yaw_rate_dps,

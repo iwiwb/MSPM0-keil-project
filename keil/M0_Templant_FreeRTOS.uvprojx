@@ -659,6 +659,16 @@
               <FileType>5</FileType>
               <FilePath>../Component/control/gimbal_control.h</FilePath>
             </File>
+            <File>
+              <FileName>gimbal_tilt_limit.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Component/control/gimbal_tilt_limit.c</FilePath>
+            </File>
+            <File>
+              <FileName>gimbal_tilt_limit.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../Component/control/gimbal_tilt_limit.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>

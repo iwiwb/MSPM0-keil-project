@@ -1,11 +1,6 @@
 /**
  * @file    gimbal_service.h
- * @brief   云台追踪 service 层接口: FreeRTOS 适配 + 状态队列 + 下发。
- *
- * @details 对称 yaw_loop_service.c: 持有 gimbal_control 纯算法控制器,
- *          每 10ms 读取摄像头目标 (uart3) + IMU 姿态/角速度 (attitude_service),
- *          调 gimbal_control_update 算法, 再经 f32c 下发两台电机速度。
- *          状态队列模块私有, 外部通过 getter 只读访问。
+ * @brief   云台追踪 service：RTOS/驱动适配与俯仰安全状态机
  */
 #ifndef GIMBAL_SERVICE_H
 #define GIMBAL_SERVICE_H
@@ -13,27 +8,62 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/** 云台状态快照 (对外只读)。 */
+typedef enum {
+    GIMBAL_TILT_STATE_DISABLED = 0,
+    GIMBAL_TILT_STATE_STARTING,
+    GIMBAL_TILT_STATE_ACTIVE,
+    GIMBAL_TILT_STATE_FAULT
+} gimbal_tilt_state_t;
+
+typedef enum {
+    GIMBAL_TILT_FAULT_NONE = 0,
+    GIMBAL_TILT_FAULT_UART_INIT,
+    GIMBAL_TILT_FAULT_COMM,
+    GIMBAL_TILT_FAULT_FEEDBACK_VALUE,
+    GIMBAL_TILT_FAULT_START_FORBIDDEN,
+    GIMBAL_TILT_FAULT_START_UNSTABLE,
+    GIMBAL_TILT_FAULT_ANGLE_LIMIT,
+    GIMBAL_TILT_FAULT_MAPPING,
+    GIMBAL_TILT_FAULT_FEEDBACK_STALE,
+    GIMBAL_TILT_FAULT_CONTROL_OVERRUN
+} gimbal_tilt_fault_t;
+
 typedef struct {
-    int16_t pan_rpm;           /**< 偏航电机目标转速 */
-    int16_t tilt_rpm;          /**< 俯仰电机目标转速 */
-    int16_t pan_visual_rpm;    /**< 视觉 PI 输出 */
+    int16_t pan_rpm;
+    int16_t tilt_rpm;             /**< 视觉外环要求的俯仰目标速度，不直接下发 */
+    int16_t pan_visual_rpm;
     int16_t tilt_visual_rpm;
-    int16_t pan_ff_rpm;        /**< IMU 前馈输出 */
-    uint16_t target_x;         /**< 目标像素 x (无效时 0) */
+    int16_t pan_ff_rpm;
+    uint16_t target_x;
     uint16_t target_y;
-    bool target_valid;         /**< 目标有效 */
-    bool attitude_valid;       /**< 姿态有效 */
+    bool target_valid;
+    bool attitude_valid;
+
+    int32_t tilt_target_deg10;
+    int32_t tilt_total_deg10;
+    int32_t tilt_safe_min_deg10;
+    int32_t tilt_safe_max_deg10;
+    uint16_t tilt_mechanical_deg10;
+    uint16_t tilt_mech_age_ms;
+    uint16_t tilt_total_age_ms;
+    gimbal_tilt_state_t tilt_state;
+    gimbal_tilt_fault_t tilt_fault;
+    bool tilt_enabled;
+    bool tilt_limit_low;
+    bool tilt_limit_high;
 } gimbal_status_t;
 
-/** 初始化云台 service: 创建状态队列, 初始化控制器。成功返回 true。 */
 bool gimbal_service_init(void);
 
-/** 10ms 节拍入口: 读摄像头+姿态 → 算法 → 下发两台电机速度 → 发布状态。
- *  内部 f32c 下发含 2×1ms 帧间隔, 总耗时约 2ms, 在 10ms 周期内。 */
-void gimbal_service_step_10ms(void);
+/** 调度器启动后执行电机安全握手。ID2 未通过反馈校验时绝不使能。 */
+bool gimbal_service_motor_start(void);
 
-/** 只读取出最新云台状态快照; 失败返回 false。 */
+/** 10ms 控制入口。period_count>1 表示错过周期，ID2 锁存故障。 */
+void gimbal_service_step_10ms(uint32_t period_count);
+
+/** 任务检测到执行间隔/耗时超限时锁存 ID2 时序故障。 */
+void gimbal_service_control_overrun(void);
+
 bool gimbal_service_get_status(gimbal_status_t *out);
 
 #endif /* GIMBAL_SERVICE_H */

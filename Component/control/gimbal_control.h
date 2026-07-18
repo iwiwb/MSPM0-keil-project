@@ -45,6 +45,9 @@ void gimbal_control_init(gimbal_control_t *c);
 /** 复位云台控制器: 清两个 PID 状态。 */
 void gimbal_control_reset(gimbal_control_t *c);
 
+/** 仅复位俯仰 PI；安全限位或故障时不影响偏航控制。 */
+void gimbal_control_reset_tilt(gimbal_control_t *c);
+
 /** 执行一次云台算法计算 (建议 100Hz, 与 gimbal_service 节拍一致)。
  *  @param c               控制器
  *  @param target_valid    目标是否有效 (摄像头有帧且未超时)

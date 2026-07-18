@@ -165,9 +165,13 @@ static void oled_task(void *pvParameters)
                 OLED_vsprint(0, 0, 16, "Tgt:  LOST   ");
             }
             OLED_vsprint(0, 16, 16, "Pan:%6d", gs.pan_rpm);
-            OLED_vsprint(0, 32, 16, "Tlt:%6d", gs.tilt_rpm);
-            OLED_vsprint(0, 48, 16, "F:%5d %s", gs.pan_ff_rpm,
-                         gs.attitude_valid ? "ok" : "bad");
+            OLED_vsprint(0, 32, 16, "S:%d A:%3d.%d",
+                         (int)gs.tilt_state,
+                         gs.tilt_mechanical_deg10 / 10,
+                         gs.tilt_mechanical_deg10 % 10);
+            OLED_vsprint(0, 48, 16, "F:%d T:%5ld",
+                         (int)gs.tilt_fault,
+                         (long)(gs.tilt_target_deg10 / 10));
         } else {
             OLED_vsprint(0, 0, 16, "mpu init...");
             clear_count = 99;   /* 强制清屏，避免残影 */
@@ -178,26 +182,37 @@ static void oled_task(void *pvParameters)
     }
 }
 
-/* 云台追踪任务: 由 TIMER_0 (10ms 硬件中断) 通知驱动, 100Hz 节拍。
- * 复用既有定时器节拍源 (原 yaw_loop/speed_loop 模式), 周期 jitter 远小于
- * vTaskDelayUntil。本任务启动时使能 TIMER_0 中断并启动计数器。
- * gimbal_service_step_10ms 内含 2×1ms 电机帧间隔, 在 10ms 周期内。 */
+/* 云台追踪任务: TIMER_0 10ms 通知驱动。启动阶段先执行 ID2 失能、
+ * 机械角/总角双重校验和位置目标预装；握手失败时 ID2 锁存失能，
+ * 但随后仍启动周期任务维持 ID1 偏航控制。 */
 static void gimbal_task(void *pvParameters)
 {
     (void)pvParameters;
 
-    /* 使能 TIMER_0 (TIMG12) 10ms 中断 + 启动计数器。
- * 优先级 3: 控制环节拍, 高于姿态采集/显示, 低于硬件关键中断。 */
+    vTaskDelay(pdMS_TO_TICKS(100));
+    (void)gimbal_service_motor_start();
+
     NVIC_SetPriority(TIMER_0_INST_INT_IRQN, 3);
     NVIC_ClearPendingIRQ(TIMER_0_INST_INT_IRQN);
     NVIC_EnableIRQ(TIMER_0_INST_INT_IRQN);
     DL_TimerG_startCounter(TIMER_0_INST);
 
-    (void)ulTaskNotifyTake(pdTRUE, 0);   /* 清除启动期间残留通知 */
+    (void)ulTaskNotifyTake(pdTRUE, 0);
+    TickType_t last_cycle_tick = xTaskGetTickCount();
     for (;;) {
-        /* 阻塞等待 TIMER_0 10ms 中断通知 (ISR 中 vTaskNotifyGiveFromISR) */
-        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        gimbal_service_step_10ms();
+        /* 同时检查累计通知、实际唤醒间隔和上次执行耗时，避免仅凭
+         * periods>1 漏掉“阻塞超过10ms但只积累一次通知”的情况。 */
+        uint32_t periods = (uint32_t)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        TickType_t cycle_start = xTaskGetTickCount();
+        if ((cycle_start - last_cycle_tick) > pdMS_TO_TICKS(15)) {
+            periods = 2U;
+        }
+        last_cycle_tick = cycle_start;
+
+        gimbal_service_step_10ms(periods);
+        if ((xTaskGetTickCount() - cycle_start) > pdMS_TO_TICKS(10)) {
+            gimbal_service_control_overrun();
+        }
     }
 }
 
