@@ -30,6 +30,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+/** IMU yaw 角速度方向符号 ±1: 云台前馈方向相反时改为 -1。
+ *  ICM20602 安装使 Z 轴对应偏航轴时默认 1。 */
+#define IMU_YAW_GYRO_SIGN       1
+
 /**
  * @brief 欧拉角姿态输出 (单位: °)
  * @note  icm20602_get_attitude() 成功返回 0 时填充。Z-Y-X 旋转顺序。
@@ -38,6 +42,7 @@ typedef struct {
     float pitch;   /**< 俯仰角 (°) */
     float roll;    /**< 横滚角 (°) */
     float yaw;     /**< 偏航角 (°) */
+    float yaw_rate_dps; /**< yaw 角速度 (°/s, 零偏修正后 Z 轴; 云台前馈用) */
 } icm_attitude_t;
 
 /**

@@ -59,6 +59,7 @@ static float attitude_normalize_deg(float angle)
 static void attitude_publish(float pitch_deg,
                              float roll_deg,
                              float yaw_deg,
+                             float yaw_rate_dps,
                              bool valid)
 {
     if (g_attitude_queue == NULL) {
@@ -69,6 +70,10 @@ static void attitude_publish(float pitch_deg,
     msg.pitch_deg10 = attitude_float_to_deg10(pitch_deg);
     msg.roll_deg10 = attitude_float_to_deg10(roll_deg);
     msg.yaw_deg10 = attitude_float_to_deg10(yaw_deg);
+    /* yaw 角速度四舍五入到 °/s (int16, 范围 ±500 够用) */
+    msg.yaw_rate_dps = (int16_t)(yaw_rate_dps >= 0.0f
+                                 ? yaw_rate_dps + 0.5f
+                                 : yaw_rate_dps - 0.5f);
     msg.valid = valid;
     (void)xQueueOverwrite(g_attitude_queue, &msg);
 }
@@ -146,22 +151,25 @@ bool attitude_service_init(void)
 
 void attitude_service_publish_invalid(void)
 {
-    attitude_publish(0.0f, 0.0f, 0.0f, false);
+    attitude_publish(0.0f, 0.0f, 0.0f, 0.0f, false);
 }
 
 void attitude_service_process_sample(float pitch_deg,
                                      float roll_deg,
-                                     float yaw_deg)
+                                     float yaw_deg,
+                                     float yaw_rate_dps)
 {
     /* 未稳定时不发布，等稳定窗口达标。 */
     if (!attitude_stabilizer_accept(pitch_deg, roll_deg, yaw_deg)) {
         return;
     }
 
-    /* 稳定后：yaw 减去锁存的零点偏移并归一，发布有效姿态。 */
+    /* 稳定后：yaw 减去锁存的零点偏移并归一，发布有效姿态。
+     * yaw 角速度不归一 (角速度无角度零点), 直接透传供云台前馈。 */
     attitude_publish(pitch_deg,
                      roll_deg,
                      attitude_normalize_deg(yaw_deg - g_stabilizer.yaw_zero_offset),
+                     yaw_rate_dps,
                      true);
 }
 

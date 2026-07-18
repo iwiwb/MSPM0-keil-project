@@ -25,7 +25,8 @@ void attitude_service_publish_invalid(void);
 /** 喂入一帧 DMP 采样；稳定前不发布，稳定后归一 yaw 零点并发布有效姿态。 */
 void attitude_service_process_sample(float pitch_deg,
                                      float roll_deg,
-                                     float yaw_deg);
+                                     float yaw_deg,
+                                     float yaw_rate_dps);
 
 /** 只读取出最新姿态快照；队列未就绪或空时返回 false。 */
 bool attitude_service_get(app_attitude_t *out);

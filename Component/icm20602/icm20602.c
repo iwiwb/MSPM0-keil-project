@@ -542,6 +542,9 @@ static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
                         1.0f - 2.0f * (q_x * q_x + q_y * q_y)) * 57.29578f;
     out->pitch = asinf(2.0f * (q_w * q_y - q_z * q_x)) * 57.29578f;
     out->yaw = m_direct_yaw_deg;
+    /* yaw 角速度 (零偏修正后 Z 轴, rad/s → °/s) 供云台前馈; 静止时 ZRU
+     * 不影响 base_gz (保留真实值), 仅停止 yaw 积分。 */
+    out->yaw_rate_dps = base_gz * 57.29578f * IMU_YAW_GYRO_SIGN;
 
     return 0;
 }

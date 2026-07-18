@@ -26,17 +26,22 @@
 #include "icm20602/icm20602.h"
 #include "common/i2c_bus.h"     /* i2c0_irq_handler (I2C 异步读中断) */
 #include "service/attitude_service.h"
+#include "service/gimbal_service.h"
 #include "common/util.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include "UART/uart0.h"
+#include "UART/uart2.h"
+#include "UART/uart3.h"
+#include "f32c/f32c.h"
 #include <stdio.h>
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  任务句柄：只保存需要被 ISR 通知的任务，其余任务句柄不保留。
  * ═══════════════════════════════════════════════════════════════════════════ */
 static TaskHandle_t g_attitude_task_handle = NULL;   /* 姿态任务句柄 (轮询驱动, 保留 ISR 通知框架) */
+static TaskHandle_t g_gimbal_task_handle = NULL;    /* 云台任务句柄 (TIMER_0 10ms 中断驱动) */
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  对外状态快照 API：只读 getter，不暴露 PID/PWM/队列等内部状态。
@@ -106,7 +111,8 @@ static void attitude_task(void *pvParameters)
         if (icm20602_async_is_complete()) {
             icm_attitude_t att;
             if (icm20602_async_finish(&att) == 0) {
-                attitude_service_process_sample(att.pitch, att.roll, att.yaw);
+                attitude_service_process_sample(att.pitch, att.roll, att.yaw,
+                                                 att.yaw_rate_dps);
                 snprintf(buf, sizeof(buf), "%7.2f,%7.2f,%7.2f\n",
                          att.pitch, att.roll, att.yaw);
                 uart0_sendStr(buf);
@@ -132,15 +138,17 @@ static void oled_task(void *pvParameters)
 
     OLED_Init();
     OLED_Clear();
-    OLED_vsprint(0, 0, 16, "mpu init...");
+    OLED_vsprint(0, 0, 16, "gimbal init...");
     OLED_Refresh();
 
     for (;;) {
         app_attitude_t attitude = {0};
+        gimbal_status_t gs = {0};
 
         if (app_tasks_get_attitude(&attitude)) {
             attitude_seen = true;
         }
+        (void)gimbal_service_get_status(&gs);
 
         /* 软件 I2C 不自动清残留字符，定期整屏清除防残影。 */
         clear_count++;
@@ -150,19 +158,46 @@ static void oled_task(void *pvParameters)
         }
 
         if (attitude_seen) {
-            //显示三个姿态角
-            OLED_vsprint(0,0,16,"P:%7.2f",attitude.pitch_deg10/10.0f);
-            OLED_vsprint(0,16,16,"R:%7.2f",attitude.roll_deg10/10.0f);
-            OLED_vsprint(0,32,16,"Y:%7.2f",attitude.yaw_deg10/10.0f);
-        }
-
-        else {
+            /* 云台状态: 目标坐标 / 偏航转速 / 俯仰转速 / 前馈+IMU */
+            if (gs.target_valid) {
+                OLED_vsprint(0, 0, 16, "Tgt:%3d,%3d", gs.target_x, gs.target_y);
+            } else {
+                OLED_vsprint(0, 0, 16, "Tgt:  LOST   ");
+            }
+            OLED_vsprint(0, 16, 16, "Pan:%6d", gs.pan_rpm);
+            OLED_vsprint(0, 32, 16, "Tlt:%6d", gs.tilt_rpm);
+            OLED_vsprint(0, 48, 16, "F:%5d %s", gs.pan_ff_rpm,
+                         gs.attitude_valid ? "ok" : "bad");
+        } else {
             OLED_vsprint(0, 0, 16, "mpu init...");
             clear_count = 99;   /* 强制清屏，避免残影 */
         }
 
         OLED_Refresh();
         vTaskDelay(pdMS_TO_TICKS(200));
+    }
+}
+
+/* 云台追踪任务: 由 TIMER_0 (10ms 硬件中断) 通知驱动, 100Hz 节拍。
+ * 复用既有定时器节拍源 (原 yaw_loop/speed_loop 模式), 周期 jitter 远小于
+ * vTaskDelayUntil。本任务启动时使能 TIMER_0 中断并启动计数器。
+ * gimbal_service_step_10ms 内含 2×1ms 电机帧间隔, 在 10ms 周期内。 */
+static void gimbal_task(void *pvParameters)
+{
+    (void)pvParameters;
+
+    /* 使能 TIMER_0 (TIMG12) 10ms 中断 + 启动计数器。
+ * 优先级 3: 控制环节拍, 高于姿态采集/显示, 低于硬件关键中断。 */
+    NVIC_SetPriority(TIMER_0_INST_INT_IRQN, 3);
+    NVIC_ClearPendingIRQ(TIMER_0_INST_INT_IRQN);
+    NVIC_EnableIRQ(TIMER_0_INST_INT_IRQN);
+    DL_TimerG_startCounter(TIMER_0_INST);
+
+    (void)ulTaskNotifyTake(pdTRUE, 0);   /* 清除启动期间残留通知 */
+    for (;;) {
+        /* 阻塞等待 TIMER_0 10ms 中断通知 (ISR 中 vTaskNotifyGiveFromISR) */
+        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        gimbal_service_step_10ms();
     }
 }
 
@@ -176,11 +211,16 @@ void app_tasks_start(void)
     if (!attitude_service_init() ) {
         while (1) {}
     }
+    if (!gimbal_service_init()) {
+        while (1) {}
+    }
 
     /* 任务表：优先级 数越高越优先，栈按实际占用留余量。 */
     xTaskCreate(led_task,        "LED",      128, NULL, 1, NULL);
     xTaskCreate(attitude_task,   "MPU",      512, NULL, 2,
                 &g_attitude_task_handle);
+    xTaskCreate(gimbal_task,     "GIMBAL",   512, NULL, 3,
+                &g_gimbal_task_handle);
     xTaskCreate(oled_task,       "OLED",     512, NULL, 1, NULL);
 
     vTaskStartScheduler();
@@ -232,6 +272,11 @@ void TIMER_0_INST_IRQHandler(void)
 
     switch (DL_TimerG_getPendingInterrupt(TIMER_0_INST)) {
     case DL_TIMER_IIDX_ZERO:
+        /* 10ms 硬件节拍 → 通知云台任务执行控制周期 */
+        if (g_gimbal_task_handle != NULL) {
+            vTaskNotifyGiveFromISR(g_gimbal_task_handle,
+                                   &xHigherPriorityTaskWoken);
+        }
         break;
     default:
         break;

@@ -28,9 +28,10 @@
 #include "led/led.h"             /* LED 指示灯 (PA22) */
 #include "led/key.h"             /* 用户按键 (PB21, 内部上拉, 按下低电平) */
 #include "UART/uart0.h"          /* 调试串口 (printf 重定向 + 收发双任务) */
+#include "UART/uart2.h"          /* UART2 -> F32C 云台电机总线 (PA23/PA24) */
+#include "UART/uart3.h"          /* UART3 -> MaixCam 摄像头 (PB2/PB3) */
 #include "icm20602/icm20602.h"   /* ICM20602 6轴IMU (I2C0, Mahony软件解算) */
-#include "tb6612/tb6612.h"       /* TB6612 双路电机驱动 (PWM + GPIO 方向) */
-#include "encoder/encoder.h"     /* 双路增量编码器 (QEI + 软件解码) */
+#include "f32c/f32c.h"           /* F32C 无刷电机协议 (云台偏航+俯仰) */
 #include "task/app_tasks.h"      /* FreeRTOS 任务创建与启动 */
 
 /**
@@ -54,8 +55,9 @@ static void prvSetupHardware(void)
     led_init();       /* LED (PA22) 已由 SysConfig 初始化，此处留作扩展 */
     key_init();       /* 按键 (PB21) 初始化消抖状态 */
     uart0_init();     /* 调试串口: 创建收发队列/互斥锁，使能 RX 中断 */
-    tb6612_init();    /* 电机驱动: 设置方向脚为停止，启动 PWM 计数器 */
-    encoder_init();   /* 编码器: 初始化计数/状态，使能右轮 GPIO 中断 */
+    uart2_init();     /* UART2 -> F32C 云台电机总线: 创建互斥锁/队列, 使能 RX 中断 */
+    uart3_init();     /* UART3 -> MaixCam: 创建目标坐标队列, 使能 RX 中断 */
+    f32c_init();      /* F32C 云台: 使能偏航+俯仰两台电机, 选速度模式, 初始静止 */
 }
 
 /**
@@ -72,7 +74,7 @@ int main(void)
 
     /* ── 启动提示: 输出到 UART0 调试串口 (115200 8N1) ──
      * 此时调度器尚未启动，uart0_sendStr 直接阻塞发送 */
-    uart0_sendStr("M0 Yaw+Speed Closed Loop Ready | yaw key | 80MHz\r\n");
+    uart0_sendStr("M0 Gimbal Tracker Ready | cam+IMU_ff | 80MHz\r\n");
 
     /* ── 创建所有 FreeRTOS 任务并启动调度器 ──
      * app_tasks_start() 内部调用 xTaskCreate() 创建应用任务，

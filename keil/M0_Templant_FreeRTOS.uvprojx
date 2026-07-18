@@ -504,6 +504,41 @@
               <FileType>5</FileType>
               <FilePath>../Component/UART/uart0.h</FilePath>
             </File>
+            <File>
+              <FileName>uart2.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Component/UART/uart2.c</FilePath>
+            </File>
+            <File>
+              <FileName>uart2.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../Component/UART/uart2.h</FilePath>
+            </File>
+            <File>
+              <FileName>uart3.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Component/UART/uart3.c</FilePath>
+            </File>
+            <File>
+              <FileName>uart3.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../Component/UART/uart3.h</FilePath>
+            </File>
+          </Files>
+        </Group>
+        <Group>
+          <GroupName>Component/f32c</GroupName>
+          <Files>
+            <File>
+              <FileName>f32c.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Component/f32c/f32c.c</FilePath>
+            </File>
+            <File>
+              <FileName>f32c.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../Component/f32c/f32c.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -614,6 +649,16 @@
               <FileType>5</FileType>
               <FilePath>../Component/control/speed_loop_core.h</FilePath>
             </File>
+            <File>
+              <FileName>gimbal_control.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Component/control/gimbal_control.c</FilePath>
+            </File>
+            <File>
+              <FileName>gimbal_control.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../Component/control/gimbal_control.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -648,6 +693,16 @@
               <FileName>speed_service.h</FileName>
               <FileType>5</FileType>
               <FilePath>../Component/service/speed_service.h</FilePath>
+            </File>
+            <File>
+              <FileName>gimbal_service.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Component/service/gimbal_service.c</FilePath>
+            </File>
+            <File>
+              <FileName>gimbal_service.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../Component/service/gimbal_service.h</FilePath>
             </File>
           </Files>
         </Group>

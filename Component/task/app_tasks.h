@@ -15,6 +15,7 @@ typedef struct {
     int32_t pitch_deg10;
     int32_t roll_deg10;
     int32_t yaw_deg10;
+    int16_t yaw_rate_dps;    /**< yaw 角速度 (°/s, 云台前馈用) */
     bool valid;              /**< true=MPU 已稳定且数据有效 */
 } app_attitude_t;
 
