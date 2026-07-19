@@ -134,22 +134,6 @@ bool SYSCFG_DL_SYSCTL_SYSPLL_init(void);
 
 
 
-
-/* Defines for I2C_0 */
-#define I2C_0_INST                                                          I2C0
-#define I2C_0_INST_IRQHandler                                    I2C0_IRQHandler
-#define I2C_0_INST_INT_IRQN                                        I2C0_INT_IRQn
-#define I2C_0_BUS_SPEED_HZ                                                100000
-#define GPIO_I2C_0_SDA_PORT                                                GPIOA
-#define GPIO_I2C_0_SDA_PIN                                         DL_GPIO_PIN_0
-#define GPIO_I2C_0_IOMUX_SDA                                      (IOMUX_PINCM1)
-#define GPIO_I2C_0_IOMUX_SDA_FUNC                       IOMUX_PINCM1_PF_I2C0_SDA
-#define GPIO_I2C_0_SCL_PORT                                                GPIOA
-#define GPIO_I2C_0_SCL_PIN                                         DL_GPIO_PIN_1
-#define GPIO_I2C_0_IOMUX_SCL                                      (IOMUX_PINCM2)
-#define GPIO_I2C_0_IOMUX_SCL_FUNC                       IOMUX_PINCM2_PF_I2C0_SCL
-
-
 /* Defines for UART_0 */
 #define UART_0_INST                                                        UART0
 #define UART_0_INST_FREQUENCY                                           40000000
@@ -171,28 +155,50 @@ bool SYSCFG_DL_SYSCTL_SYSPLL_init(void);
 
 
 
+/* Defines for ADC_GRAY */
+#define ADC_GRAY_INST                                                       ADC0
+#define ADC_GRAY_INST_IRQHandler                                 ADC0_IRQHandler
+#define ADC_GRAY_INST_INT_IRQN                                   (ADC0_INT_IRQn)
+#define ADC_GRAY_ADCMEM_0                                     DL_ADC12_MEM_IDX_0
+#define ADC_GRAY_ADCMEM_0_REF                    DL_ADC12_REFERENCE_VOLTAGE_VDDA
+#define ADC_GRAY_ADCMEM_0_REF_VOLTAGE_V                                      3.3
+#define GPIO_ADC_GRAY_C4_PORT                                              GPIOB
+#define GPIO_ADC_GRAY_C4_PIN                                      DL_GPIO_PIN_25
+#define GPIO_ADC_GRAY_IOMUX_C4                                   (IOMUX_PINCM56)
+#define GPIO_ADC_GRAY_IOMUX_C4_FUNC               (IOMUX_PINCM56_PF_UNCONNECTED)
+
+
+
 /* Port definition for Pin Group LED */
 #define LED_PORT                                                         (GPIOB)
 
 /* Defines for PIN_22: GPIOB.22 with pinCMx 50 on package pin 21 */
 #define LED_PIN_22_PIN                                          (DL_GPIO_PIN_22)
 #define LED_PIN_22_IOMUX                                         (IOMUX_PINCM50)
-/* Port definition for Pin Group GPIO_MPU6050_INT */
-#define GPIO_MPU6050_INT_PORT                                            (GPIOB)
-
-/* Defines for PIN_MPU6050_INT: GPIOB.4 with pinCMx 17 on package pin 52 */
-// pins affected by this interrupt request:["PIN_MPU6050_INT"]
-#define GPIO_MPU6050_INT_INT_IRQN                               (GPIOB_INT_IRQn)
-#define GPIO_MPU6050_INT_INT_IIDX               (DL_INTERRUPT_GROUP1_IIDX_GPIOB)
-#define GPIO_MPU6050_INT_PIN_MPU6050_INT_IIDX                (DL_GPIO_IIDX_DIO4)
-#define GPIO_MPU6050_INT_PIN_MPU6050_INT_PIN                     (DL_GPIO_PIN_4)
-#define GPIO_MPU6050_INT_PIN_MPU6050_INT_IOMUX                   (IOMUX_PINCM17)
 /* Port definition for Pin Group GPIO_KEY_USER */
 #define GPIO_KEY_USER_PORT                                               (GPIOB)
 
 /* Defines for PIN_KEY_USER: GPIOB.21 with pinCMx 49 on package pin 20 */
 #define GPIO_KEY_USER_PIN_KEY_USER_PIN                          (DL_GPIO_PIN_21)
 #define GPIO_KEY_USER_PIN_KEY_USER_IOMUX                         (IOMUX_PINCM49)
+/* Port definition for Pin Group GPIO_KEY_DISTANCE */
+#define GPIO_KEY_DISTANCE_PORT                                           (GPIOA)
+
+/* Defines for PIN_KEY_DISTANCE: GPIOA.18 with pinCMx 40 on package pin 11 */
+#define GPIO_KEY_DISTANCE_PIN_KEY_DISTANCE_PIN                  (DL_GPIO_PIN_18)
+#define GPIO_KEY_DISTANCE_PIN_KEY_DISTANCE_IOMUX                 (IOMUX_PINCM40)
+/* Port definition for Pin Group GPIO_GRAY_ADDRESS */
+#define GPIO_GRAY_ADDRESS_PORT                                           (GPIOB)
+
+/* Defines for PIN_AD0: GPIOB.23 with pinCMx 51 on package pin 22 */
+#define GPIO_GRAY_ADDRESS_PIN_AD0_PIN                           (DL_GPIO_PIN_23)
+#define GPIO_GRAY_ADDRESS_PIN_AD0_IOMUX                          (IOMUX_PINCM51)
+/* Defines for PIN_AD1: GPIOB.26 with pinCMx 57 on package pin 28 */
+#define GPIO_GRAY_ADDRESS_PIN_AD1_PIN                           (DL_GPIO_PIN_26)
+#define GPIO_GRAY_ADDRESS_PIN_AD1_IOMUX                          (IOMUX_PINCM57)
+/* Defines for PIN_AD2: GPIOB.27 with pinCMx 58 on package pin 29 */
+#define GPIO_GRAY_ADDRESS_PIN_AD2_PIN                           (DL_GPIO_PIN_27)
+#define GPIO_GRAY_ADDRESS_PIN_AD2_IOMUX                          (IOMUX_PINCM58)
 /* Port definition for Pin Group GPIO_OLED_SW_I2C */
 #define GPIO_OLED_SW_I2C_PORT                                            (GPIOA)
 
@@ -245,8 +251,8 @@ bool SYSCFG_DL_SYSCTL_SYSPLL_init(void);
 void SYSCFG_DL_PWM_TB6612_init(void);
 void SYSCFG_DL_QEI_ENCODER_LEFT_init(void);
 void SYSCFG_DL_TIMER_0_init(void);
-void SYSCFG_DL_I2C_0_init(void);
 void SYSCFG_DL_UART_0_init(void);
+void SYSCFG_DL_ADC_GRAY_init(void);
 
 
 bool SYSCFG_DL_saveConfiguration(void);

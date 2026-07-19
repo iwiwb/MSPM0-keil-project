@@ -637,6 +637,26 @@
           </Files>
         </Group>
         <Group>
+          <GroupName>Component/gray_sensor</GroupName>
+          <Files>
+            <File>
+              <FileName>gray_sensor.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Component/gray_sensor/gray_sensor.c</FilePath>
+            </File>
+            <File>
+              <FileName>gray_sensor.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../Component/gray_sensor/gray_sensor.h</FilePath>
+            </File>
+            <File>
+              <FileName>gray_sensor_config.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../Component/gray_sensor/gray_sensor_config.h</FilePath>
+            </File>
+          </Files>
+        </Group>
+        <Group>
           <GroupName>Component/task</GroupName>
           <Files>
             <File>
