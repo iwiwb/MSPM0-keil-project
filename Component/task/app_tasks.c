@@ -149,10 +149,10 @@ static void distance_task(void *pvParameters)
     }
 }
 
-/* PB21 按键任务：
- *   - 空闲/已到达：按下启动一次预设距离行驶。
- *   - 行驶中：按下紧急中止并制动。 */
-static void distance_key_task(void *pvParameters)
+uint32_t gear[7] = {0, 30, 200, 400, -20, -150, -400};
+static int32_t  g_speed_gear_idx = 0;
+/* PB21 按键任务：按下一次切换到下一速度档位。序列 0→30→60→90→120→150→0 */
+static void speed_key_task(void *pvParameters)
 {
     (void)pvParameters;
     bool key_was = false;
@@ -161,13 +161,11 @@ static void distance_key_task(void *pvParameters)
         bool key_now = key_read_user();
 
         if (key_now && !key_was) {
-            if (distance_service_is_active_snapshot()) {
-                (void)app_tasks_abort_distance();
-            } else {
-                (void)app_tasks_drive_distance(DEFAULT_DRIVE_COUNTS,
-                                               DEFAULT_CRUISE_RPM,
-                                               DEFAULT_BRAKE_MARGIN);
+            g_speed_gear_idx++;
+            if (g_speed_gear_idx >= 7) {
+                g_speed_gear_idx = 0;
             }
+            (void)app_tasks_set_wheel_speed_target(gear[g_speed_gear_idx], gear[g_speed_gear_idx]);
         }
 
         key_was = key_now;
@@ -175,23 +173,19 @@ static void distance_key_task(void *pvParameters)
     }
 }
 
-/* OLED 显示：
- *   - 行驶中/已到达：显示距离状态（目标/已行驶/剩余/巡航速度）。
- *   - 空闲：显示速度快照 + READY 提示。 */
 static void oled_task(void *pvParameters)
 {
     (void)pvParameters;
-    app_distance_status_t ds;
     app_wheel_speed_t ws;
     uint16_t clear_count = 99;
 
     OLED_Init();
     OLED_Clear();
-    OLED_vsprint(0, 0, 16, "Dist-Ctrl Init");
+    OLED_vsprint(0, 0, 16, "Speed-Only Init");
     OLED_Refresh();
 
     for (;;) {
-        bool ds_ok = app_tasks_get_distance_status(&ds);
+        bool valid = app_tasks_get_wheel_speed(&ws);
 
         clear_count++;
         if (clear_count >= 100) {
@@ -199,35 +193,23 @@ static void oled_task(void *pvParameters)
             clear_count = 0;
         }
 
-        if (ds_ok && (ds.active || ds.reached)) {
-            const char *tag = ds.active ? "RUN" : "DONE";
-            OLED_vsprint(0, 0,  16, "DIST:%s %ld",
-                         tag, (long)ds.target_counts);
-            OLED_vsprint(0, 16, 16, "got:%ld left:%ld",
-                         (long)ds.travelled_counts,
-                         (long)ds.remaining_counts);
-            OLED_vsprint(0, 32, 16, "RPM:%ld",
-                         (long)ds.cruise_rpm);
-            if (ds.reached && !ds.active) {
-                OLED_vsprint(0, 48, 16, "REACHED");
-            } else {
-                (void)app_tasks_get_wheel_speed(&ws);
-                OLED_vsprint(0, 48, 16, "%s",
-                             ws.stopped ? "BRAKE" : "DRIVE");
-            }
+        if (!valid) {
+            OLED_vsprint(0, 0, 16, "wait speed init");
+            OLED_vsprint(0, 16, 16, "spd loop init..");
         } else {
-            (void)app_tasks_get_wheel_speed(&ws);
             int32_t la = util_abs_i32(ws.left_rpm);
             int32_t ra = util_abs_i32(ws.right_rpm);
+            int32_t lta = util_abs_i32(ws.left_target_rpm);
             char ls = (ws.left_rpm < 0) ? '-' : ' ';
             char rs = (ws.right_rpm < 0) ? '-' : ' ';
 
-            OLED_vsprint(0, 0,  16, "READY press KEY");
-            OLED_vsprint(0, 16, 16, "L:%c%3ld R:%c%3ld",
+            OLED_vsprint(0, 0, 16, "L:%c%3ld R:%c%3ld",
                          ls, (long)la, rs, (long)ra);
-            OLED_vsprint(0, 32, 16, "TGT:%ld cnts",
-                         (long)DEFAULT_DRIVE_COUNTS);
-            OLED_vsprint(0, 48, 16, "%s", ws.stopped ? "STOP" : "RUN ");
+            OLED_vsprint(0, 16, 16, "LT:%4ld RT:%4ld",
+                         (long)ws.left_target_rpm, (long)ws.right_target_rpm);
+            OLED_vsprint(0, 32, 16, "Gear:%ldRPM [%ld]",
+                         (long)gear[g_speed_gear_idx], (long)g_speed_gear_idx);
+            OLED_vsprint(0, 48, 16, "%s", ws.stopped ? "STOPPED" : "RUNNING ");
         }
 
         OLED_Refresh();
@@ -246,11 +228,7 @@ static void debug_print(void *pvParameters)
     char buf[128];
 
     for (;;) {
-        if (app_tasks_get_distance_status(&ds) && (ds.active || ds.reached)) {
-            snprintf(buf, sizeof(buf), "D,%ld,%ld\r\n",
-                     (long)ds.travelled_counts, (long)ds.remaining_counts);
-            uart0_sendStr(buf);
-        } else if (app_tasks_get_wheel_speed(&ws)) {
+        if (app_tasks_get_wheel_speed(&ws)) {
             snprintf(buf, sizeof(buf), "S,%ld,%ld\r\n",
                      (long)ws.left_rpm, (long)ws.right_rpm);
             uart0_sendStr(buf);
@@ -277,7 +255,7 @@ void app_tasks_start(void)
     xTaskCreate(speed_loop_task,   "SPD_LOOP", 512, NULL, 3,
                 &g_speed_loop_task_handle);
     xTaskCreate(distance_task,     "DIST",     384, NULL, 4, NULL);
-    xTaskCreate(distance_key_task, "DIST_KEY", 192, NULL, 2, NULL);
+    xTaskCreate(speed_key_task, "DIST_KEY", 192, NULL, 2, NULL);
     xTaskCreate(oled_task,         "OLED",     512, NULL, 1, NULL);
 #if SPEED_DEBUG_PRINT_ENABLE
     xTaskCreate(debug_print,       "DEBUG",    512, NULL, 1, NULL);

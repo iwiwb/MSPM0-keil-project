@@ -24,7 +24,7 @@
 #include <stdint.h>
 
 /* 0：正速度前进；1：正速度后退，并同步反转闭环速度坐标。 */
-#define TB6612_REVERSE_DIRECTION  1
+#define TB6612_REVERSE_DIRECTION  0
 
 /**
  * @brief  初始化 TB6612 驱动
