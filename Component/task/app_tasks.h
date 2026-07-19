@@ -36,9 +36,13 @@ bool app_tasks_get_wheel_speed(app_wheel_speed_t *out);
  * 运动形态：直行（左右轮同速同向），统计左右轮平均累计计数。
  * 停车策略：匀速行驶，到 target - brake_margin 时下发 (0,0) 由速度环制动。 */
 
-/** 启动一次距离行驶。cruise_rpm 带符号（正=前进，负=后退）。
- *  行驶期间外部速度目标 API 将被拒绝。返回 true=命令已入队。 */
-bool app_tasks_drive_distance(int32_t target_counts, int32_t cruise_rpm);
+/** 启动一次距离行驶。
+ * @param target_counts 目标脉冲数，符号决定行驶方向。
+ * @param cruise_rpm 巡航速度 RPM，符号应与 target_counts 一致。
+ * @param brake_margin 制动余量脉冲数；到目标前该余量处开始制动。
+ * @return true=命令已入队。行驶期间外部速度目标 API 将被拒绝。 */
+bool app_tasks_drive_distance(int32_t target_counts, int32_t cruise_rpm,
+                              int32_t brake_margin);
 
 /** 紧急中止当前距离行驶并制动。 */
 bool app_tasks_abort_distance(void);

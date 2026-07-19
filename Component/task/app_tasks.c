@@ -7,16 +7,15 @@
  *            TIMER_0 (10ms) → speed_loop_task → speed_service → tb6612
  *
  *          距离控制为速度环上层监督（distance_task，10ms）：
- *            - 读速度环状态快照中的左右轮累计计数，取平均；
- *            - 交 distance_control 纯算法决定左右轮目标 RPM；
- *            - 下发 speed_service_set_target()，到点 (0,0) 由速度环制动。
+ *            - distance_task 仅调用 distance_service 的周期入口；
+ *            - service 层读取速度快照、执行距离算法并下发速度目标；
+ *            - 到点 (0,0) 由速度环制动。
  *
  *          PB21 按键：空闲/到达时启动一次预设距离行驶；行驶中按下则中止。
  *          OLED 显示距离控制状态（行驶中/已到达）或速度快照（空闲时）。
  */
 
 #include "FreeRTOS.h"
-#include "queue.h"
 #include "task.h"
 #include "ti_msp_dl_config.h"
 #include "task/app_tasks.h"
@@ -25,7 +24,7 @@
 #include "oled/oled.h"
 #include "encoder/encoder.h"
 #include "service/speed_service.h"
-#include "control/distance_control.h"
+#include "service/distance_service.h"
 #include "common/util.h"
 #include "UART/uart0.h"
 #include <stdint.h>
@@ -52,17 +51,7 @@
 /* ═══════════════════════════════════════════════════════════════════════════
  *  任务句柄与全局状态
  * ═══════════════════════════════════════════════════════════════════════════ */
-static TaskHandle_t   g_speed_loop_task_handle = NULL;
-static TaskHandle_t   g_distance_task_handle   = NULL;
-static QueueHandle_t  g_distance_cmd_queue     = NULL;  /* 长度 1，覆盖写 */
-static distance_control_t g_distance_ctrl;              /* 距离控制纯算法状态 */
-
-/** 距离控制命令消息（入队/出队统一类型）。 */
-typedef struct {
-    int32_t target_counts;
-    int32_t cruise_rpm;
-    int32_t brake_margin;
-} dist_cmd_t;
+static TaskHandle_t g_speed_loop_task_handle = NULL;
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  对外 API
@@ -71,7 +60,7 @@ typedef struct {
 bool app_tasks_set_wheel_speed_target(int32_t left_rpm, int32_t right_rpm)
 {
     /* 距离控制行驶期间拒绝外部速度目标，避免冲突。 */
-    if (distance_control_is_active(&g_distance_ctrl)) {
+    if (distance_service_is_active_snapshot()) {
         return false;
     }
     return speed_service_set_target(left_rpm, right_rpm);
@@ -92,36 +81,30 @@ bool app_tasks_get_wheel_speed(app_wheel_speed_t *out)
     return true;
 }
 
-bool app_tasks_drive_distance(int32_t target_counts, int32_t cruise_rpm)
+bool app_tasks_drive_distance(int32_t target_counts, int32_t cruise_rpm,
+                              int32_t brake_margin)
 {
-    if (g_distance_cmd_queue == NULL) {
-        return false;
-    }
-    dist_cmd_t cmd = {
-        .target_counts = target_counts,
-        .cruise_rpm    = cruise_rpm,
-        .brake_margin  = DEFAULT_BRAKE_MARGIN,
-    };
-    return (xQueueOverwrite(g_distance_cmd_queue, &cmd) == pdPASS);
+    return distance_service_start(target_counts, cruise_rpm, brake_margin);
 }
 
 bool app_tasks_abort_distance(void)
 {
-    distance_control_abort(&g_distance_ctrl);
-    return speed_service_set_target(0, 0);
+    return distance_service_abort();
 }
 
 bool app_tasks_get_distance_status(app_distance_status_t *out)
 {
-    if (out == NULL) {
+    distance_service_state_t state;
+
+    if (out == NULL || !distance_service_get_state(&state)) {
         return false;
     }
-    out->target_counts    = g_distance_ctrl.target_counts;
-    out->travelled_counts = g_distance_ctrl.travelled;
-    out->remaining_counts = g_distance_ctrl.remaining;
-    out->cruise_rpm       = g_distance_ctrl.cruise_rpm;
-    out->active           = distance_control_is_active(&g_distance_ctrl);
-    out->reached          = distance_control_is_reached(&g_distance_ctrl);
+    out->target_counts    = state.target_counts;
+    out->travelled_counts = state.travelled_counts;
+    out->remaining_counts = state.remaining_counts;
+    out->cruise_rpm       = state.cruise_rpm;
+    out->active           = state.active;
+    out->reached          = state.reached;
     return true;
 }
 
@@ -155,45 +138,13 @@ static void speed_loop_task(void *pvParameters)
     }
 }
 
-/* 距离控制任务：10ms 监督，速度环上层。
- * 优先级 4 高于 speed_loop (3)：到点时下发的 (0,0) 能及时被速度环接收。
- * 不直接访问编码器/TB6612，只读速度环状态快照 + 下发速度目标。 */
+/* 距离控制任务：仅提供 10ms 调度，服务层负责命令、状态和速度环适配。 */
 static void distance_task(void *pvParameters)
 {
     (void)pvParameters;
 
     for (;;) {
-        /* 取最新命令（非阻塞）。 */
-        dist_cmd_t cmd;
-        if (g_distance_cmd_queue != NULL &&
-            xQueueReceive(g_distance_cmd_queue, &cmd, 0) == pdPASS) {
-            speed_service_state_t ss;
-            if (speed_service_get_state(&ss)) {
-                int32_t avg = (ss.left_count + ss.right_count) / 2;
-                distance_control_start(&g_distance_ctrl,
-                                       cmd.target_counts,
-                                       cmd.cruise_rpm,
-                                       cmd.brake_margin,
-                                       avg);
-            }
-        }
-
-        if (!distance_control_is_active(&g_distance_ctrl)) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
-        }
-
-        /* 10ms 监督：读平均累计计数，交纯算法决定左右轮目标。 */
-        speed_service_state_t ss;
-        if (speed_service_get_state(&ss)) {
-            int32_t avg = (ss.left_count + ss.right_count) / 2;
-            int32_t left_rpm = 0;
-            int32_t right_rpm = 0;
-            (void)distance_control_update(&g_distance_ctrl, avg,
-                                          &left_rpm, &right_rpm);
-            (void)speed_service_set_target(left_rpm, right_rpm);
-        }
-
+        distance_service_step_10ms();
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
@@ -210,11 +161,12 @@ static void distance_key_task(void *pvParameters)
         bool key_now = key_read_user();
 
         if (key_now && !key_was) {
-            if (distance_control_is_active(&g_distance_ctrl)) {
+            if (distance_service_is_active_snapshot()) {
                 (void)app_tasks_abort_distance();
             } else {
                 (void)app_tasks_drive_distance(DEFAULT_DRIVE_COUNTS,
-                                               DEFAULT_CRUISE_RPM);
+                                               DEFAULT_CRUISE_RPM,
+                                               DEFAULT_BRAKE_MARGIN);
             }
         }
 
@@ -317,17 +269,14 @@ void app_tasks_start(void)
         while (1) {}
     }
 
-    distance_control_init(&g_distance_ctrl);
-    g_distance_cmd_queue = xQueueCreate(1, sizeof(dist_cmd_t));
-    if (g_distance_cmd_queue == NULL) {
+    if (!distance_service_init()) {
         while (1) {}
     }
 
     xTaskCreate(led_task,          "LED",      128, NULL, 1, NULL);
     xTaskCreate(speed_loop_task,   "SPD_LOOP", 512, NULL, 3,
                 &g_speed_loop_task_handle);
-    xTaskCreate(distance_task,     "DIST",     384, NULL, 4,
-                &g_distance_task_handle);
+    xTaskCreate(distance_task,     "DIST",     384, NULL, 4, NULL);
     xTaskCreate(distance_key_task, "DIST_KEY", 192, NULL, 2, NULL);
     xTaskCreate(oled_task,         "OLED",     512, NULL, 1, NULL);
 #if SPEED_DEBUG_PRINT_ENABLE
