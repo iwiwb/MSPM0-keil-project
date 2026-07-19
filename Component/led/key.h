@@ -19,4 +19,10 @@ void key_init(void);
  */
 bool key_read_user(void);
 
+/**
+ * @brief 读取 PA18 距离选择按键（软件消抖）
+ * @return true=按下（高电平），false=释放（内部下拉）
+ */
+bool key_read_distance_select(void);
+
 #endif /* KEY_H */

@@ -1,129 +1,181 @@
 #include "FreeRTOS.h"
-#include "queue.h"
 #include "task.h"
 #include "ti_msp_dl_config.h"
 #include "task/app_tasks.h"
+#include "common/util.h"
+#include "encoder/encoder.h"
 #include "gray_sensor/gray_sensor.h"
 #include "led/key.h"
 #include "led/led.h"
 #include "oled/oled.h"
+#include "service/distance_service.h"
+#include "service/line_tracking_service.h"
+#include "service/speed_service.h"
 #include "UART/uart0.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <string.h>
 
-#define CALIBRATION_FRAME_COUNT 200U
-#define CALIBRATION_OLED_PERIOD_MS 100U
+#define TRACKING_DEBUG_PRINT_ENABLE       1
+#define TRACKING_BRAKE_MARGIN_COUNTS      300
+#define TRACKING_DISTANCE_PRESET_COUNT    4U
+
+static const int32_t g_tracking_distance_presets[
+    TRACKING_DISTANCE_PRESET_COUNT] = {5000, 10000, 15000, 20000};
 
 typedef enum {
-    CAL_STATE_WAIT_WHITE = 0,
-    CAL_STATE_CAPTURE_WHITE,
-    CAL_STATE_WAIT_BLACK,
-    CAL_STATE_CAPTURE_BLACK,
-    CAL_STATE_DONE,
-    CAL_STATE_ERROR
-} calibration_state_t;
+    MOTION_MODE_IDLE = 0,
+    MOTION_MODE_MANUAL,
+    MOTION_MODE_STRAIGHT_DISTANCE,
+    MOTION_MODE_LINE_TRACKING
+} motion_mode_t;
 
-typedef struct {
-    calibration_state_t state;
-    uint16_t sample_count;
-    uint8_t valid_mask;
-    bool adc_ok;
-    uint16_t raw[GRAY_SENSOR_CHANNEL_COUNT];
-    uint16_t white_avg[GRAY_SENSOR_CHANNEL_COUNT];
-    uint16_t white_min[GRAY_SENSOR_CHANNEL_COUNT];
-    uint16_t white_max[GRAY_SENSOR_CHANNEL_COUNT];
-    uint16_t black_avg[GRAY_SENSOR_CHANNEL_COUNT];
-    uint16_t black_min[GRAY_SENSOR_CHANNEL_COUNT];
-    uint16_t black_max[GRAY_SENSOR_CHANNEL_COUNT];
-} calibration_snapshot_t;
+static TaskHandle_t g_control_task_handle = NULL;
+static TaskHandle_t g_speed_loop_task_handle = NULL;
+static volatile motion_mode_t g_motion_mode = MOTION_MODE_IDLE;
+static volatile uint8_t g_distance_preset_index = 0U;
+static volatile uint32_t g_control_overruns = 0U;
 
-typedef struct {
-    uint32_t sum[GRAY_SENSOR_CHANNEL_COUNT];
-    uint16_t min[GRAY_SENSOR_CHANNEL_COUNT];
-    uint16_t max[GRAY_SENSOR_CHANNEL_COUNT];
-    uint16_t count;
-} calibration_accumulator_t;
-
-static TaskHandle_t g_calibration_task_handle = NULL;
-static QueueHandle_t g_calibration_snapshot_queue = NULL;
-
-static void accumulator_reset(calibration_accumulator_t *acc)
+static motion_mode_t motion_mode_get(void)
 {
-    uint8_t channel;
-    memset(acc, 0, sizeof(*acc));
-    for (channel = 0U; channel < GRAY_SENSOR_CHANNEL_COUNT; channel++) {
-        acc->min[channel] = UINT16_MAX;
-    }
+    motion_mode_t mode;
+    taskENTER_CRITICAL();
+    mode = g_motion_mode;
+    taskEXIT_CRITICAL();
+    return mode;
 }
 
-static void accumulator_add(calibration_accumulator_t *acc,
-                            const uint16_t raw[GRAY_SENSOR_CHANNEL_COUNT])
+static void motion_mode_set(motion_mode_t mode)
 {
-    uint8_t channel;
-    for (channel = 0U; channel < GRAY_SENSOR_CHANNEL_COUNT; channel++) {
-        uint16_t value = raw[channel];
-        acc->sum[channel] += value;
-        if (value < acc->min[channel]) {
-            acc->min[channel] = value;
-        }
-        if (value > acc->max[channel]) {
-            acc->max[channel] = value;
-        }
-    }
-    acc->count++;
+    taskENTER_CRITICAL();
+    g_motion_mode = mode;
+    taskEXIT_CRITICAL();
 }
 
-static void accumulator_finish(const calibration_accumulator_t *acc,
-                               uint16_t avg[GRAY_SENSOR_CHANNEL_COUNT],
-                               uint16_t min[GRAY_SENSOR_CHANNEL_COUNT],
-                               uint16_t max[GRAY_SENSOR_CHANNEL_COUNT])
+static bool motion_try_claim(motion_mode_t mode)
 {
-    uint8_t channel;
-    if (acc->count == 0U) {
-        return;
+    bool claimed = false;
+    taskENTER_CRITICAL();
+    if (g_motion_mode == MOTION_MODE_IDLE) {
+        g_motion_mode = mode;
+        claimed = true;
     }
-    for (channel = 0U; channel < GRAY_SENSOR_CHANNEL_COUNT; channel++) {
-        avg[channel] = (uint16_t)(acc->sum[channel] / acc->count);
-        min[channel] = acc->min[channel];
-        max[channel] = acc->max[channel];
-    }
+    taskEXIT_CRITICAL();
+    return claimed;
 }
 
-static uint8_t validate_calibration(const calibration_snapshot_t *snapshot)
+bool app_tasks_set_wheel_speed_target(int32_t left_rpm, int32_t right_rpm)
 {
-    uint8_t channel;
-    uint8_t mask = 0U;
-    for (channel = 0U; channel < GRAY_SENSOR_CHANNEL_COUNT; channel++) {
-        uint16_t white = snapshot->white_avg[channel];
-        uint16_t black = snapshot->black_avg[channel];
-        if (white > black &&
-            (uint16_t)(white - black) >= GRAY_SENSOR_MIN_CALIBRATION_SPAN) {
-            mask |= (uint8_t)(1U << channel);
-        }
+    bool accepted = false;
+    motion_mode_t next_mode = (left_rpm == 0 && right_rpm == 0) ?
+                              MOTION_MODE_IDLE : MOTION_MODE_MANUAL;
+
+    taskENTER_CRITICAL();
+    if (g_motion_mode == MOTION_MODE_IDLE ||
+        g_motion_mode == MOTION_MODE_MANUAL) {
+        g_motion_mode = next_mode;
+        accepted = true;
     }
-    return mask;
+    taskEXIT_CRITICAL();
+    if (!accepted) {
+        return false;
+    }
+
+    if (next_mode == MOTION_MODE_MANUAL) {
+        speed_service_clear_emergency_stop();
+    }
+    if (!speed_service_set_target(left_rpm, right_rpm)) {
+        motion_mode_set(MOTION_MODE_IDLE);
+        return false;
+    }
+    return true;
 }
 
-static void publish_snapshot(const calibration_snapshot_t *snapshot)
+bool app_tasks_get_wheel_speed(app_wheel_speed_t *out)
 {
-    if (g_calibration_snapshot_queue != NULL) {
-        (void)xQueueOverwrite(g_calibration_snapshot_queue, snapshot);
+    speed_service_state_t state;
+    if (out == NULL || !speed_service_get_state(&state)) {
+        return false;
     }
+    out->left_rpm = state.left_rpm;
+    out->right_rpm = state.right_rpm;
+    out->left_target_rpm = state.left_target_rpm;
+    out->right_target_rpm = state.right_target_rpm;
+    out->stopped = state.stopped;
+    return true;
 }
 
-static const char *state_name(calibration_state_t state)
+bool app_tasks_drive_distance(int32_t target_counts, int32_t cruise_rpm,
+                              int32_t brake_margin)
 {
-    switch (state) {
-    case CAL_STATE_WAIT_WHITE:    return "WAIT WHITE";
-    case CAL_STATE_CAPTURE_WHITE: return "CAP WHITE";
-    case CAL_STATE_WAIT_BLACK:    return "WAIT BLACK";
-    case CAL_STATE_CAPTURE_BLACK: return "CAP BLACK";
-    case CAL_STATE_DONE:          return "CAL DONE";
-    case CAL_STATE_ERROR:         return "CAL ERROR";
-    default:                      return "UNKNOWN";
+    if (!motion_try_claim(MOTION_MODE_STRAIGHT_DISTANCE)) {
+        return false;
     }
+    speed_service_clear_emergency_stop();
+    if (!distance_service_start(target_counts, cruise_rpm, brake_margin)) {
+        motion_mode_set(MOTION_MODE_IDLE);
+        return false;
+    }
+    return true;
+}
+
+bool app_tasks_abort_distance(void)
+{
+    if (motion_mode_get() != MOTION_MODE_STRAIGHT_DISTANCE) {
+        return false;
+    }
+    return distance_service_abort();
+}
+
+bool app_tasks_get_distance_status(app_distance_status_t *out)
+{
+    distance_service_state_t state;
+    if (out == NULL || !distance_service_get_state(&state)) {
+        return false;
+    }
+    out->target_counts = state.target_counts;
+    out->travelled_counts = state.travelled_counts;
+    out->remaining_counts = state.remaining_counts;
+    out->cruise_rpm = state.cruise_rpm;
+    out->active = state.active;
+    out->reached = state.reached;
+    out->fault = state.fault;
+    return true;
+}
+
+bool app_tasks_start_line_tracking(int32_t target_counts,
+                                   int32_t brake_margin)
+{
+    if (!motion_try_claim(MOTION_MODE_LINE_TRACKING)) {
+        return false;
+    }
+    if (!line_tracking_service_start(target_counts, brake_margin)) {
+        motion_mode_set(MOTION_MODE_IDLE);
+        return false;
+    }
+    return true;
+}
+
+bool app_tasks_abort_line_tracking(void)
+{
+    if (motion_mode_get() != MOTION_MODE_LINE_TRACKING) {
+        return false;
+    }
+    return line_tracking_service_abort();
+}
+
+bool app_tasks_get_line_tracking_status(app_line_tracking_status_t *out)
+{
+    if (out == NULL || !line_tracking_service_get_state(&out->control)) {
+        return false;
+    }
+    taskENTER_CRITICAL();
+    out->selected_distance_index = g_distance_preset_index;
+    out->selected_distance_counts =
+        g_tracking_distance_presets[g_distance_preset_index];
+    out->control_overruns = g_control_overruns;
+    taskEXIT_CRITICAL();
+    return true;
 }
 
 static void led_task(void *pvParameters)
@@ -135,17 +187,51 @@ static void led_task(void *pvParameters)
     }
 }
 
-static void calibration_task(void *pvParameters)
+static void handle_control_keys(void)
+{
+    static bool user_key_was = false;
+    static bool distance_key_was = false;
+    bool user_key_now = key_read_user();
+    bool distance_key_now = key_read_distance_select();
+    bool user_pressed = user_key_now && !user_key_was;
+    bool distance_pressed = distance_key_now && !distance_key_was;
+    motion_mode_t mode = motion_mode_get();
+
+    user_key_was = user_key_now;
+    distance_key_was = distance_key_now;
+
+    if (distance_pressed && mode == MOTION_MODE_IDLE) {
+        g_distance_preset_index++;
+        if (g_distance_preset_index >= TRACKING_DISTANCE_PRESET_COUNT) {
+            g_distance_preset_index = 0U;
+        }
+    }
+
+    if (!user_pressed) {
+        return;
+    }
+
+    if (mode == MOTION_MODE_LINE_TRACKING) {
+        (void)app_tasks_abort_line_tracking();
+    } else if (mode == MOTION_MODE_STRAIGHT_DISTANCE) {
+        (void)app_tasks_abort_distance();
+    } else if (mode == MOTION_MODE_MANUAL) {
+        (void)speed_service_set_target(0, 0);
+        motion_mode_set(MOTION_MODE_IDLE);
+    } else {
+        int32_t target = g_tracking_distance_presets[g_distance_preset_index];
+        (void)app_tasks_start_line_tracking(target,
+                                            TRACKING_BRAKE_MARGIN_COUNTS);
+    }
+}
+
+/*
+ * 统一上层10ms任务：定时器只通知本任务；本任务更新灰度/循迹/定距目标后，
+ * 再通知速度环。同一节拍严格保证“上层目标先更新，速度内环后执行”。
+ */
+static void control_task(void *pvParameters)
 {
     (void)pvParameters;
-    calibration_snapshot_t snapshot = {0};
-    calibration_accumulator_t accumulator;
-    bool key_was = false;
-
-    snapshot.state = CAL_STATE_WAIT_WHITE;
-    snapshot.adc_ok = true;
-    accumulator_reset(&accumulator);
-    publish_snapshot(&snapshot);
 
     NVIC_SetPriority(TIMER_0_INST_INT_IRQN, 3);
     NVIC_ClearPendingIRQ(TIMER_0_INST_INT_IRQN);
@@ -153,240 +239,205 @@ static void calibration_task(void *pvParameters)
     DL_TimerG_startCounter(TIMER_0_INST);
 
     for (;;) {
-        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-
-        bool scan_ok = gray_sensor_scan_raw(snapshot.raw);
-        snapshot.adc_ok = scan_ok;
-        bool key_now = key_read_user();
-        bool key_pressed = key_now && !key_was;
-        key_was = key_now;
-
-        if (!scan_ok) {
-            snapshot.state = CAL_STATE_ERROR;
-            snapshot.sample_count = 0U;
-            snapshot.valid_mask = 0U;
-            publish_snapshot(&snapshot);
+        uint32_t notify_count = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (notify_count > 1U) {
+            motion_mode_t fault_mode = motion_mode_get();
+            g_control_overruns += notify_count - 1U;
+            speed_service_emergency_stop();
+            if (fault_mode == MOTION_MODE_LINE_TRACKING) {
+                (void)line_tracking_service_abort();
+                line_tracking_service_step_10ms();
+            } else if (fault_mode == MOTION_MODE_STRAIGHT_DISTANCE) {
+                (void)distance_service_abort();
+                distance_service_step_10ms();
+            }
+            motion_mode_set(MOTION_MODE_IDLE);
+            if (g_speed_loop_task_handle != NULL) {
+                xTaskNotifyGive(g_speed_loop_task_handle);
+            }
             continue;
         }
 
-        switch (snapshot.state) {
-        case CAL_STATE_WAIT_WHITE:
-            if (key_pressed) {
-                accumulator_reset(&accumulator);
-                snapshot.sample_count = 0U;
-                snapshot.state = CAL_STATE_CAPTURE_WHITE;
+        if (speed_service_is_emergency_stopped()) {
+            motion_mode_t stopped_mode = motion_mode_get();
+            if (stopped_mode == MOTION_MODE_LINE_TRACKING) {
+                (void)line_tracking_service_abort();
+            } else if (stopped_mode == MOTION_MODE_STRAIGHT_DISTANCE) {
+                (void)distance_service_abort();
+                distance_service_step_10ms();
             }
-            break;
-
-        case CAL_STATE_CAPTURE_WHITE:
-            accumulator_add(&accumulator, snapshot.raw);
-            snapshot.sample_count = accumulator.count;
-            if (accumulator.count >= CALIBRATION_FRAME_COUNT) {
-                accumulator_finish(&accumulator,
-                                   snapshot.white_avg,
-                                   snapshot.white_min,
-                                   snapshot.white_max);
-                snapshot.sample_count = 0U;
-                snapshot.state = CAL_STATE_WAIT_BLACK;
-            }
-            break;
-
-        case CAL_STATE_WAIT_BLACK:
-            if (key_pressed) {
-                accumulator_reset(&accumulator);
-                snapshot.sample_count = 0U;
-                snapshot.state = CAL_STATE_CAPTURE_BLACK;
-            }
-            break;
-
-        case CAL_STATE_CAPTURE_BLACK:
-            accumulator_add(&accumulator, snapshot.raw);
-            snapshot.sample_count = accumulator.count;
-            if (accumulator.count >= CALIBRATION_FRAME_COUNT) {
-                accumulator_finish(&accumulator,
-                                   snapshot.black_avg,
-                                   snapshot.black_min,
-                                   snapshot.black_max);
-                snapshot.valid_mask = validate_calibration(&snapshot);
-                snapshot.sample_count = 0U;
-                snapshot.state = (snapshot.valid_mask == 0xFFU) ?
-                                 CAL_STATE_DONE : CAL_STATE_ERROR;
-            }
-            break;
-
-        case CAL_STATE_DONE:
-        case CAL_STATE_ERROR:
-            if (key_pressed) {
-                calibration_snapshot_t restart = {0};
-                restart.state = CAL_STATE_WAIT_WHITE;
-                restart.adc_ok = true;
-                snapshot = restart;
-                accumulator_reset(&accumulator);
-            }
-            break;
-
-        default:
-            snapshot.state = CAL_STATE_ERROR;
-            break;
+            motion_mode_set(MOTION_MODE_IDLE);
         }
 
-        publish_snapshot(&snapshot);
+        handle_control_keys();
+        motion_mode_t mode = motion_mode_get();
+
+        /* 停止状态也扫描并发布灰度预览，但不会覆盖其他模式速度目标。 */
+        line_tracking_service_step_10ms();
+
+        if (mode == MOTION_MODE_LINE_TRACKING) {
+            if (!line_tracking_service_is_active_snapshot()) {
+                motion_mode_set(MOTION_MODE_IDLE);
+            }
+        } else if (mode == MOTION_MODE_STRAIGHT_DISTANCE) {
+            distance_service_step_10ms();
+            if (!distance_service_is_active_snapshot()) {
+                motion_mode_set(MOTION_MODE_IDLE);
+            }
+        }
+
+        /* 即使 ADC/循迹故障也必须走到这里，让速度环执行停车目标。 */
+        if (g_speed_loop_task_handle != NULL) {
+            xTaskNotifyGive(g_speed_loop_task_handle);
+        }
     }
 }
 
-static void oled_show_values(const char *title,
-                             const uint16_t values[GRAY_SENSOR_CHANNEL_COUNT])
+static void speed_loop_task(void *pvParameters)
 {
-    OLED_vsprint(0, 0, 12, "%s", title);
-    OLED_vsprint(0, 12, 12, "1:%4u 2:%4u", values[0], values[1]);
-    OLED_vsprint(0, 24, 12, "3:%4u 4:%4u", values[2], values[3]);
-    OLED_vsprint(0, 36, 12, "5:%4u 6:%4u", values[4], values[5]);
-    OLED_vsprint(0, 48, 12, "7:%4u 8:%4u", values[6], values[7]);
+    (void)pvParameters;
+    for (;;) {
+        uint32_t notify_count =
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(30));
+        if (notify_count != 1U) {
+            speed_service_emergency_stop();
+            continue;
+        }
+        speed_service_step_10ms();
+    }
+}
+
+static const char *fault_name(line_tracking_fault_t fault)
+{
+    switch (fault) {
+    case LINE_TRACK_FAULT_NONE:        return "OK";
+    case LINE_TRACK_FAULT_ADC:         return "ADC";
+    case LINE_TRACK_FAULT_CALIBRATION: return "CAL";
+    case LINE_TRACK_FAULT_LOST:        return "LOST";
+    case LINE_TRACK_FAULT_SPEED_STATE: return "SPD";
+    case LINE_TRACK_FAULT_PROGRESS:    return "MOVE";
+    default:                           return "UNK";
+    }
 }
 
 static void oled_task(void *pvParameters)
 {
     (void)pvParameters;
-    calibration_snapshot_t snapshot = {0};
-    uint8_t done_page = 0U;
-    uint8_t page_ticks = 0U;
+    app_line_tracking_status_t status;
 
     OLED_Init();
     OLED_Clear();
-    OLED_vsprint(0, 0, 16, "Gray Cal Init");
+    OLED_vsprint(0, 0, 16, "Gray Track Init");
     OLED_Refresh();
 
     for (;;) {
-        if (g_calibration_snapshot_queue != NULL &&
-            xQueuePeek(g_calibration_snapshot_queue, &snapshot, 0) == pdPASS) {
-            OLED_Clear();
-            if (snapshot.state == CAL_STATE_CAPTURE_WHITE ||
-                snapshot.state == CAL_STATE_CAPTURE_BLACK) {
-                OLED_vsprint(0, 0, 12, "%s %3u/200",
-                             state_name(snapshot.state), snapshot.sample_count);
-                OLED_vsprint(0, 12, 12, "1:%4u 2:%4u", snapshot.raw[0], snapshot.raw[1]);
-                OLED_vsprint(0, 24, 12, "3:%4u 4:%4u", snapshot.raw[2], snapshot.raw[3]);
-                OLED_vsprint(0, 36, 12, "5:%4u 6:%4u", snapshot.raw[4], snapshot.raw[5]);
-                OLED_vsprint(0, 48, 12, "7:%4u 8:%4u", snapshot.raw[6], snapshot.raw[7]);
-            } else if (snapshot.state == CAL_STATE_WAIT_BLACK) {
-                oled_show_values("WHITE DONE/PB21", snapshot.white_avg);
-            } else if (snapshot.state == CAL_STATE_DONE) {
-                if (done_page == 0U) {
-                    oled_show_values("DONE WHITE", snapshot.white_avg);
-                } else {
-                    oled_show_values("DONE BLACK", snapshot.black_avg);
-                }
-            } else if (snapshot.state == CAL_STATE_ERROR) {
-                OLED_vsprint(0, 0, 12, "CAL ERROR PB21");
-                OLED_vsprint(0, 12, 12, "ADC:%s MASK:%02X",
-                             snapshot.adc_ok ? "OK" : "FAIL",
-                             snapshot.valid_mask);
-                OLED_vsprint(0, 24, 12, "Check OUT/line");
-                OLED_vsprint(0, 36, 12, "W must > B");
-                OLED_vsprint(0, 48, 12, "span >= %u", GRAY_SENSOR_MIN_CALIBRATION_SPAN);
-            } else {
-                OLED_vsprint(0, 0, 12, "WAIT WHITE");
-                OLED_vsprint(0, 12, 12, "Place all white");
-                OLED_vsprint(0, 24, 12, "Press PB21");
-                OLED_vsprint(0, 36, 12, "OUT:PB25 A0_4");
-                OLED_vsprint(0, 48, 12, "Motor disabled");
-            }
-            OLED_Refresh();
-
-            page_ticks++;
-            if (page_ticks >= 10U) {
-                page_ticks = 0U;
-                done_page ^= 1U;
-            }
+        OLED_Clear();
+        if (!app_tasks_get_line_tracking_status(&status)) {
+            OLED_vsprint(0, 0, 16, "wait service");
+        } else {
+            OLED_vsprint(0, 0, 16, "D:%ld R:%ld",
+                         (long)status.selected_distance_counts,
+                         (long)status.control.remaining_counts);
+            OLED_vsprint(0, 16, 16, "E:%ld T:%ld",
+                         (long)status.control.line_position,
+                         (long)status.control.turn_rpm);
+            OLED_vsprint(0, 32, 16, "L:%ld R:%ld",
+                         (long)status.control.left_target_rpm,
+                         (long)status.control.right_target_rpm);
+            OLED_vsprint(0, 48, 16, "%s %s O:%lu",
+                         status.control.active ? "TRACK" :
+                         (status.control.reached ? "DONE" : "STOP"),
+                         fault_name(status.control.fault),
+                         (unsigned long)status.control_overruns);
         }
-        vTaskDelay(pdMS_TO_TICKS(CALIBRATION_OLED_PERIOD_MS));
+        OLED_Refresh();
+        vTaskDelay(pdMS_TO_TICKS(200));
     }
 }
 
-static void uart_print_array(const char *name,
-                             const uint16_t values[GRAY_SENSOR_CHANNEL_COUNT])
-{
-    char buffer[192];
-    snprintf(buffer, sizeof(buffer),
-             "%s,%u,%u,%u,%u,%u,%u,%u,%u\r\n",
-             name, values[0], values[1], values[2], values[3],
-             values[4], values[5], values[6], values[7]);
-    uart0_sendStr(buffer);
-}
-
-static void uart_result_task(void *pvParameters)
+#if TRACKING_DEBUG_PRINT_ENABLE
+static void debug_task(void *pvParameters)
 {
     (void)pvParameters;
-    calibration_snapshot_t snapshot = {0};
-    calibration_state_t last_state = (calibration_state_t)0xFF;
-    char buffer[256];
+    app_line_tracking_status_t status;
+    char buffer[192];
+    uint32_t sequence = 0U;
 
     for (;;) {
-        if (g_calibration_snapshot_queue != NULL &&
-            xQueuePeek(g_calibration_snapshot_queue, &snapshot, 0) == pdPASS &&
-            snapshot.state != last_state) {
-            snprintf(buffer, sizeof(buffer), "CAL state=%s count=%u mask=%02X adc=%u\r\n",
-                     state_name(snapshot.state), snapshot.sample_count,
-                     snapshot.valid_mask, snapshot.adc_ok ? 1U : 0U);
+        if (app_tasks_get_line_tracking_status(&status)) {
+            snprintf(buffer, sizeof(buffer),
+                     "TEL seq=%lu t=%lu en=%u line=%u pos=%ld turn=%ld l=%ld r=%ld travel=%ld remain=%ld fault=%u ov=%lu\r\n",
+                     (unsigned long)sequence++,
+                     (unsigned long)xTaskGetTickCount(),
+                     status.control.active ? 1U : 0U,
+                     status.control.line_detected ? 1U : 0U,
+                     (long)status.control.line_position,
+                     (long)status.control.turn_rpm,
+                     (long)status.control.left_target_rpm,
+                     (long)status.control.right_target_rpm,
+                     (long)status.control.travelled_counts,
+                     (long)status.control.remaining_counts,
+                     (unsigned int)status.control.fault,
+                     (unsigned long)status.control_overruns);
             uart0_sendStr(buffer);
-
-            if (snapshot.state == CAL_STATE_WAIT_BLACK) {
-                uart_print_array("WHITE_AVG", snapshot.white_avg);
-                uart_print_array("WHITE_MIN", snapshot.white_min);
-                uart_print_array("WHITE_MAX", snapshot.white_max);
-            } else if (snapshot.state == CAL_STATE_DONE ||
-                       snapshot.state == CAL_STATE_ERROR) {
-                uart_print_array("WHITE_AVG", snapshot.white_avg);
-                uart_print_array("WHITE_MIN", snapshot.white_min);
-                uart_print_array("WHITE_MAX", snapshot.white_max);
-                uart_print_array("BLACK_AVG", snapshot.black_avg);
-                uart_print_array("BLACK_MIN", snapshot.black_min);
-                uart_print_array("BLACK_MAX", snapshot.black_max);
-                snprintf(buffer, sizeof(buffer),
-                         "static const uint16_t gray_white[8] = {%uU,%uU,%uU,%uU,%uU,%uU,%uU,%uU};\r\n",
-                         snapshot.white_avg[0], snapshot.white_avg[1],
-                         snapshot.white_avg[2], snapshot.white_avg[3],
-                         snapshot.white_avg[4], snapshot.white_avg[5],
-                         snapshot.white_avg[6], snapshot.white_avg[7]);
-                uart0_sendStr(buffer);
-                snprintf(buffer, sizeof(buffer),
-                         "static const uint16_t gray_black[8] = {%uU,%uU,%uU,%uU,%uU,%uU,%uU,%uU};\r\n",
-                         snapshot.black_avg[0], snapshot.black_avg[1],
-                         snapshot.black_avg[2], snapshot.black_avg[3],
-                         snapshot.black_avg[4], snapshot.black_avg[5],
-                         snapshot.black_avg[6], snapshot.black_avg[7]);
-                uart0_sendStr(buffer);
-            }
-            last_state = snapshot.state;
         }
-        vTaskDelay(pdMS_TO_TICKS(50));
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
+#endif
 
 void app_tasks_start(void)
 {
-    g_calibration_snapshot_queue =
-        xQueueCreate(1, sizeof(calibration_snapshot_t));
-    if (g_calibration_snapshot_queue == NULL) {
+    if (!speed_service_init() ||
+        !distance_service_init() ||
+        !line_tracking_service_init()) {
         while (1) {}
     }
 
-    xTaskCreate(calibration_task, "GRAY_CAL", 512, NULL, 4,
-                &g_calibration_task_handle);
-    xTaskCreate(oled_task, "OLED", 512, NULL, 1, NULL);
-    xTaskCreate(uart_result_task, "CAL_UART", 512, NULL, 1, NULL);
-    xTaskCreate(led_task, "LED", 128, NULL, 1, NULL);
+    BaseType_t create_ok = pdPASS;
+    if (xTaskCreate(control_task, "GRAY_CTRL", 768, NULL, 3,
+                    &g_control_task_handle) != pdPASS) {
+        create_ok = pdFAIL;
+    }
+    if (xTaskCreate(speed_loop_task, "SPD_LOOP", 512, NULL, 4,
+                    &g_speed_loop_task_handle) != pdPASS) {
+        create_ok = pdFAIL;
+    }
+    if (xTaskCreate(oled_task, "OLED", 512, NULL, 1, NULL) != pdPASS) {
+        create_ok = pdFAIL;
+    }
+#if TRACKING_DEBUG_PRINT_ENABLE
+    if (xTaskCreate(debug_task, "TRACK_DBG", 512, NULL, 1, NULL) != pdPASS) {
+        create_ok = pdFAIL;
+    }
+#endif
+    if (xTaskCreate(led_task, "LED", 128, NULL, 1, NULL) != pdPASS) {
+        create_ok = pdFAIL;
+    }
+    if (create_ok != pdPASS) {
+        speed_service_emergency_stop();
+        while (1) {}
+    }
 
     vTaskStartScheduler();
     while (1) {}
+}
+
+void GROUP1_IRQHandler(void)
+{
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    if (encoder_right_int_is_pending()) {
+        encoder_right_irq_handler();
+    }
+    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
 }
 
 void TIMER_0_INST_IRQHandler(void)
 {
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
     if (DL_TimerG_getPendingInterrupt(TIMER_0_INST) == DL_TIMER_IIDX_ZERO &&
-        g_calibration_task_handle != NULL) {
-        vTaskNotifyGiveFromISR(g_calibration_task_handle,
+        g_control_task_handle != NULL) {
+        vTaskNotifyGiveFromISR(g_control_task_handle,
                                &xHigherPriorityTaskWoken);
     }
     portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
@@ -413,8 +464,8 @@ void vApplicationGetTimerTaskMemory(StaticTask_t **ppxTimerTaskTCBBuffer,
     StackType_t **ppxTimerTaskStackBuffer, uint32_t *pulTimerTaskStackSize)
 {
     static StaticTask_t xTimerTaskTCB;
-    static StackType_t uxTimerTaskStack[configTIMER_TASK_STACK_DEPTH];
+    static StackType_t uxIdleTaskStack[configTIMER_TASK_STACK_DEPTH];
     *ppxTimerTaskTCBBuffer = &xTimerTaskTCB;
-    *ppxTimerTaskStackBuffer = uxTimerTaskStack;
+    *ppxTimerTaskStackBuffer = uxIdleTaskStack;
     *pulTimerTaskStackSize = configTIMER_TASK_STACK_DEPTH;
 }

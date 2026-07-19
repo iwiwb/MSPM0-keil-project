@@ -56,6 +56,12 @@ void distance_control_start(distance_control_t *ctx,
                             int32_t brake_margin,
                             int32_t current_avg);
 
+/** 启动只负责进度/到达判断的距离监督，不要求巡航速度。 */
+void distance_control_start_progress(distance_control_t *ctx,
+                                     int32_t target_counts,
+                                     int32_t brake_margin,
+                                     int32_t current_avg);
+
 /**
  * @brief  10ms 监督入口。
  * @param  ctx           状态指针
@@ -71,6 +77,14 @@ bool distance_control_update(distance_control_t *ctx,
                              int32_t current_avg,
                              int32_t *out_left_rpm,
                              int32_t *out_right_rpm);
+
+/**
+ * @brief 仅更新距离进度和到达状态，不产生左右轮速度目标。
+ * @retval true 本周期刚进入 REACHED；false 未到达或原本已停止。
+ * @note 供循迹定距复用，转向差速仍由循迹控制器产生。
+ */
+bool distance_control_update_progress(distance_control_t *ctx,
+                                      int32_t current_avg);
 
 /** 紧急中止：立即置 REACHED，后续 update 输出 (0,0)。 */
 void distance_control_abort(distance_control_t *ctx);

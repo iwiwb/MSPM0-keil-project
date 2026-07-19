@@ -599,6 +599,16 @@
               <FileType>5</FileType>
               <FilePath>../Component/control/distance_control.h</FilePath>
             </File>
+            <File>
+              <FileName>line_tracking_control.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Component/control/line_tracking_control.c</FilePath>
+            </File>
+            <File>
+              <FileName>line_tracking_control.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../Component/control/line_tracking_control.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -623,6 +633,16 @@
               <FileName>distance_service.h</FileName>
               <FileType>5</FileType>
               <FilePath>../Component/service/distance_service.h</FilePath>
+            </File>
+            <File>
+              <FileName>line_tracking_service.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Component/service/line_tracking_service.c</FilePath>
+            </File>
+            <File>
+              <FileName>line_tracking_service.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../Component/service/line_tracking_service.h</FilePath>
             </File>
           </Files>
         </Group>

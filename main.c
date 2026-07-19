@@ -1,11 +1,13 @@
 /**
  * @file  main.c
- * @brief 灰度传感器白/黑标定固件（电机永久禁用）
+ * @brief MSPM0G3507 FreeRTOS 八路灰度循迹 + 编码器定距工程
  */
 #include "ti_msp_dl_config.h"
 #include "led/led.h"
 #include "led/key.h"
 #include "UART/uart0.h"
+#include "tb6612/tb6612.h"
+#include "encoder/encoder.h"
 #include "gray_sensor/gray_sensor.h"
 #include "task/app_tasks.h"
 
@@ -15,16 +17,15 @@ static void prvSetupHardware(void)
     led_init();
     key_init();
     uart0_init();
+    tb6612_init();
+    encoder_init();
     gray_sensor_init();
-
-    /* 标定分支禁止调用 tb6612_init()/encoder_init()，PWM计数器不启动。 */
-    DL_TimerG_stopCounter(PWM_TB6612_INST);
 }
 
 int main(void)
 {
     prvSetupHardware();
-    uart0_sendStr("Gray sensor calibration | OUT=PB25/A0_4 | motor disabled\r\n");
+    uart0_sendStr("M0 Gray Tracking Ready | OUT=PB25/A0_4 | PB21 start/stop | PA18 distance\r\n");
     app_tasks_start();
     while (1) {}
 }

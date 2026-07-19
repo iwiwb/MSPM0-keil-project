@@ -32,12 +32,16 @@
 #include "ti_msp_dl_config.h"
 
 /* ── 引脚宏 (由 SysConfig 生成) ── */
-#define KEY_PORT   GPIO_KEY_USER_PORT
-#define KEY_PIN    GPIO_KEY_USER_PIN_KEY_USER_PIN
+#define KEY_PORT            GPIO_KEY_USER_PORT
+#define KEY_PIN             GPIO_KEY_USER_PIN_KEY_USER_PIN
+#define DISTANCE_KEY_PORT   GPIO_KEY_DISTANCE_PORT
+#define DISTANCE_KEY_PIN    GPIO_KEY_DISTANCE_PIN_KEY_DISTANCE_PIN
 
-/* ── 消抖状态 ── */
-static bool last_raw  = false;  /* 上一次原始电平 */
-static bool debounced = false;  /* 消抖后的稳定电平 */
+/* ── 两个按键独立消抖状态 ── */
+static bool last_raw = false;
+static bool debounced = false;
+static bool distance_last_raw = false;
+static bool distance_debounced = false;
 
 /**
  * @brief  按键初始化
@@ -46,8 +50,10 @@ static bool debounced = false;  /* 消抖后的稳定电平 */
  */
 void key_init(void)
 {
-    last_raw  = false;
+    last_raw = false;
     debounced = false;
+    distance_last_raw = false;
+    distance_debounced = false;
 }
 
 /**
@@ -64,16 +70,22 @@ void key_init(void)
  */
 bool key_read_user(void)
 {
-    /* 读取原始电平: 低电平(DL_GPIO_readPins==0) = 按下 = true */
+    /* PB21：内部上拉，低电平按下。 */
     bool raw = (DL_GPIO_readPins(KEY_PORT, KEY_PIN) == 0);
-
-    /* 消抖: 连续两次相同才更新 */
     if (raw == last_raw) {
         debounced = raw;
     }
-
-    /* 保存本次原始值供下次比较 */
     last_raw = raw;
-
     return debounced;
+}
+
+bool key_read_distance_select(void)
+{
+    /* PA18：内部下拉，高电平按下。 */
+    bool raw = (DL_GPIO_readPins(DISTANCE_KEY_PORT, DISTANCE_KEY_PIN) != 0U);
+    if (raw == distance_last_raw) {
+        distance_debounced = raw;
+    }
+    distance_last_raw = raw;
+    return distance_debounced;
 }

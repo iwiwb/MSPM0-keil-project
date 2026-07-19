@@ -16,6 +16,7 @@ typedef struct {
     int32_t cruise_rpm;        /**< 巡航速度 RPM */
     bool active;               /**< true=正在行驶 */
     bool reached;              /**< true=已到达或已中止并制动 */
+    bool fault;                /**< true=速度状态异常并已锁存停车 */
 } distance_service_state_t;
 
 /** 初始化距离控制服务。须在 speed_service_init() 后调用。 */
