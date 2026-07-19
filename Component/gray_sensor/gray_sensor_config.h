@@ -6,11 +6,14 @@
 #define GRAY_SENSOR_ADC_FULL_SCALE            4095U
 #define GRAY_SENSOR_ADC_SAMPLES_PER_CHANNEL   8U
 #define GRAY_SENSOR_ADDRESS_SETTLE_US         10U
-#define GRAY_SENSOR_ADC_TIMEOUT_LOOPS         20000U
+#define GRAY_SENSOR_ADC_TIMEOUT_US            100U
 #define GRAY_SENSOR_MIN_CALIBRATION_SPAN       100U
 
 /* 传感器倒装后设为 1，使数组下标仍保持“左到右”。 */
 #define GRAY_SENSOR_REVERSE_ORDER              0
+
+/* 完成实车白/黑各200帧标定并替换下方数组后，必须手动改为 1。 */
+#define GRAY_SENSOR_CALIBRATION_READY          0
 
 /*
  * 临时值仅用于编译和台架通路验证。完成 gray-sensor-calibration 分支
