@@ -37,10 +37,14 @@ static void gray_sensor_select_channel(uint8_t channel)
                  GRAY_SENSOR_ADDRESS_SETTLE_US);
 }
 
+static uint32_t gray_sensor_elapsed_cycles(uint32_t start, uint32_t now)
+{
+    uint32_t period = SysTick->LOAD + 1U;
+    return (start >= now) ? (start - now) : (start + period - now);
+}
+
 static bool gray_sensor_adc_read_once(uint16_t *value)
 {
-    uint32_t timeout = GRAY_SENSOR_ADC_TIMEOUT_LOOPS;
-
     if (value == NULL) {
         return false;
     }
@@ -50,16 +54,17 @@ static bool gray_sensor_adc_read_once(uint16_t *value)
     DL_ADC12_enableConversions(ADC_GRAY_INST);
     DL_ADC12_startConversion(ADC_GRAY_INST);
 
-    while ((DL_ADC12_getRawInterruptStatus(
-                ADC_GRAY_INST,
-                DL_ADC12_INTERRUPT_MEM0_RESULT_LOADED) == 0U) &&
-           (timeout > 0U)) {
-        timeout--;
-    }
-
-    if (timeout == 0U) {
-        DL_ADC12_disableConversions(ADC_GRAY_INST);
-        return false;
+    uint32_t start = SysTick->VAL;
+    uint32_t timeout_cycles = (CPUCLK_FREQ / 1000000U) *
+                              GRAY_SENSOR_ADC_TIMEOUT_US;
+    while (DL_ADC12_getRawInterruptStatus(
+               ADC_GRAY_INST,
+               DL_ADC12_INTERRUPT_MEM0_RESULT_LOADED) == 0U) {
+        if (gray_sensor_elapsed_cycles(start, SysTick->VAL) >=
+            timeout_cycles) {
+            DL_ADC12_disableConversions(ADC_GRAY_INST);
+            return false;
+        }
     }
 
     *value = DL_ADC12_getMemResult(ADC_GRAY_INST, DL_ADC12_MEM_IDX_0);
