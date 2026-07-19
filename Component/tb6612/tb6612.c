@@ -144,9 +144,17 @@ static void set_motor(const char motor, int16_t speed)
     if (motor == 'A') {
         /* ── 通道 A (左电机) ── */
         if (speed > 0) {
-            set_dir_a(1, 0);   /* AIN1=1, AIN2=0 → 正转 (前进) */
+#if TB6612_REVERSE_DIRECTION
+            set_dir_a(0, 1);   /* 正速度后退 */
+#else
+            set_dir_a(1, 0);   /* 正速度前进 */
+#endif
         } else if (speed < 0) {
-            set_dir_a(0, 1);   /* AIN1=0, AIN2=1 → 反转 (后退) */
+#if TB6612_REVERSE_DIRECTION
+            set_dir_a(1, 0);   /* 负速度前进 */
+#else
+            set_dir_a(0, 1);   /* 负速度后退 */
+#endif
         } else {
             set_dir_a(0, 0);   /* AIN1=0, AIN2=0 → 滑行停止 (Hi-Z) */
         }
@@ -154,9 +162,17 @@ static void set_motor(const char motor, int16_t speed)
     } else {
         /* ── 通道 B (右电机) ── */
         if (speed > 0) {
-            set_dir_b(1, 0);   /* BIN1=1, BIN2=0 → 正转 (前进) */
+#if TB6612_REVERSE_DIRECTION
+            set_dir_b(0, 1);   /* 正速度后退 */
+#else
+            set_dir_b(1, 0);   /* 正速度前进 */
+#endif
         } else if (speed < 0) {
-            set_dir_b(0, 1);   /* BIN1=0, BIN2=1 → 反转 (后退) */
+#if TB6612_REVERSE_DIRECTION
+            set_dir_b(1, 0);   /* 负速度前进 */
+#else
+            set_dir_b(0, 1);   /* 负速度后退 */
+#endif
         } else {
             set_dir_b(0, 0);   /* BIN1=0, BIN2=0 → 滑行停止 (Hi-Z) */
         }

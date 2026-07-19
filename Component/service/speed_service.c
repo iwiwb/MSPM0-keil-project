@@ -112,6 +112,15 @@ void speed_service_step_10ms(void)
     encoder_data_t encoder;
     encoder_get_data(&encoder);
 
+    /* 电机方向整体反转时，反馈速度与累计里程坐标也必须反转。
+     * 否则 PID 会成为正反馈，且固定距离控制无法到达目标。 */
+#if TB6612_REVERSE_DIRECTION
+    encoder.left_delta  = -encoder.left_delta;
+    encoder.right_delta = -encoder.right_delta;
+    encoder.left_count  = -encoder.left_count;
+    encoder.right_count = -encoder.right_count;
+#endif
+
     speed_loop_core_output_t output = {0};
     if (speed_loop_core_update(&g_speed_core,
                                encoder.left_delta,
