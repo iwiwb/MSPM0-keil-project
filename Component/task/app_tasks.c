@@ -11,6 +11,7 @@
 #include "service/distance_service.h"
 #include "service/line_tracking_service.h"
 #include "service/speed_service.h"
+#include "tb6612/tb6612.h"
 #include "UART/uart0.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -391,6 +392,7 @@ void app_tasks_start(void)
     if (!speed_service_init() ||
         !distance_service_init() ||
         !line_tracking_service_init()) {
+        tb6612_brake();
         while (1) {}
     }
 
@@ -420,6 +422,7 @@ void app_tasks_start(void)
     }
 
     vTaskStartScheduler();
+    tb6612_brake();
     while (1) {}
 }
 
@@ -447,6 +450,7 @@ void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
 {
     (void)xTask;
     (void)pcTaskName;
+    tb6612_brake();
     while (1) {}
 }
 
