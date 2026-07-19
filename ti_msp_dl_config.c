@@ -55,8 +55,8 @@ SYSCONFIG_WEAK void SYSCFG_DL_init(void)
     SYSCFG_DL_PWM_TB6612_init();
     SYSCFG_DL_QEI_ENCODER_LEFT_init();
     SYSCFG_DL_TIMER_0_init();
-    SYSCFG_DL_I2C_0_init();
     SYSCFG_DL_UART_0_init();
+    SYSCFG_DL_ADC_GRAY_init();
     /* Ensure backup structures have no valid state */
 
 	gQEI_ENCODER_LEFTBackup.backupRdy 	= false;
@@ -94,16 +94,16 @@ SYSCONFIG_WEAK void SYSCFG_DL_initPower(void)
     DL_TimerG_reset(PWM_TB6612_INST);
     DL_TimerG_reset(QEI_ENCODER_LEFT_INST);
     DL_TimerG_reset(TIMER_0_INST);
-    DL_I2C_reset(I2C_0_INST);
     DL_UART_Main_reset(UART_0_INST);
+    DL_ADC12_reset(ADC_GRAY_INST);
 
     DL_GPIO_enablePower(GPIOA);
     DL_GPIO_enablePower(GPIOB);
     DL_TimerG_enablePower(PWM_TB6612_INST);
     DL_TimerG_enablePower(QEI_ENCODER_LEFT_INST);
     DL_TimerG_enablePower(TIMER_0_INST);
-    DL_I2C_enablePower(I2C_0_INST);
     DL_UART_Main_enablePower(UART_0_INST);
+    DL_ADC12_enablePower(ADC_GRAY_INST);
     delay_cycles(POWER_STARTUP_DELAY);
 }
 
@@ -121,17 +121,6 @@ SYSCONFIG_WEAK void SYSCFG_DL_GPIO_init(void)
     DL_GPIO_initPeripheralInputFunction(GPIO_QEI_ENCODER_LEFT_PHA_IOMUX,GPIO_QEI_ENCODER_LEFT_PHA_IOMUX_FUNC);
     DL_GPIO_initPeripheralInputFunction(GPIO_QEI_ENCODER_LEFT_PHB_IOMUX,GPIO_QEI_ENCODER_LEFT_PHB_IOMUX_FUNC);
 
-    DL_GPIO_initPeripheralInputFunctionFeatures(GPIO_I2C_0_IOMUX_SDA,
-        GPIO_I2C_0_IOMUX_SDA_FUNC, DL_GPIO_INVERSION_DISABLE,
-        DL_GPIO_RESISTOR_NONE, DL_GPIO_HYSTERESIS_DISABLE,
-        DL_GPIO_WAKEUP_DISABLE);
-    DL_GPIO_initPeripheralInputFunctionFeatures(GPIO_I2C_0_IOMUX_SCL,
-        GPIO_I2C_0_IOMUX_SCL_FUNC, DL_GPIO_INVERSION_DISABLE,
-        DL_GPIO_RESISTOR_NONE, DL_GPIO_HYSTERESIS_DISABLE,
-        DL_GPIO_WAKEUP_DISABLE);
-    DL_GPIO_enableHiZ(GPIO_I2C_0_IOMUX_SDA);
-    DL_GPIO_enableHiZ(GPIO_I2C_0_IOMUX_SCL);
-
     DL_GPIO_initPeripheralOutputFunction(
         GPIO_UART_0_IOMUX_TX, GPIO_UART_0_IOMUX_TX_FUNC);
     DL_GPIO_initPeripheralInputFunction(
@@ -139,13 +128,19 @@ SYSCONFIG_WEAK void SYSCFG_DL_GPIO_init(void)
 
     DL_GPIO_initDigitalOutput(LED_PIN_22_IOMUX);
 
-    DL_GPIO_initDigitalInputFeatures(GPIO_MPU6050_INT_PIN_MPU6050_INT_IOMUX,
-		 DL_GPIO_INVERSION_DISABLE, DL_GPIO_RESISTOR_PULL_UP,
-		 DL_GPIO_HYSTERESIS_DISABLE, DL_GPIO_WAKEUP_DISABLE);
-
     DL_GPIO_initDigitalInputFeatures(GPIO_KEY_USER_PIN_KEY_USER_IOMUX,
 		 DL_GPIO_INVERSION_DISABLE, DL_GPIO_RESISTOR_PULL_UP,
 		 DL_GPIO_HYSTERESIS_DISABLE, DL_GPIO_WAKEUP_DISABLE);
+
+    DL_GPIO_initDigitalInputFeatures(GPIO_KEY_DISTANCE_PIN_KEY_DISTANCE_IOMUX,
+		 DL_GPIO_INVERSION_DISABLE, DL_GPIO_RESISTOR_PULL_DOWN,
+		 DL_GPIO_HYSTERESIS_DISABLE, DL_GPIO_WAKEUP_DISABLE);
+
+    DL_GPIO_initDigitalOutput(GPIO_GRAY_ADDRESS_PIN_AD0_IOMUX);
+
+    DL_GPIO_initDigitalOutput(GPIO_GRAY_ADDRESS_PIN_AD1_IOMUX);
+
+    DL_GPIO_initDigitalOutput(GPIO_GRAY_ADDRESS_PIN_AD2_IOMUX);
 
     DL_GPIO_initDigitalOutput(GPIO_OLED_SW_I2C_PIN_OLED_SDA_IOMUX);
 
@@ -180,16 +175,19 @@ SYSCONFIG_WEAK void SYSCFG_DL_GPIO_init(void)
     DL_GPIO_enableInterrupt(GPIOA, GPIO_ENCODER_RIGHT_PIN_RIGHT_A_PIN |
 		GPIO_ENCODER_RIGHT_PIN_RIGHT_B_PIN);
     DL_GPIO_clearPins(GPIOB, LED_PIN_22_PIN |
+		GPIO_GRAY_ADDRESS_PIN_AD0_PIN |
+		GPIO_GRAY_ADDRESS_PIN_AD1_PIN |
+		GPIO_GRAY_ADDRESS_PIN_AD2_PIN |
 		GPIO_TB6612_PIN_AIN1_PIN |
 		GPIO_TB6612_PIN_AIN2_PIN |
 		GPIO_TB6612_PIN_BIN2_PIN);
     DL_GPIO_enableOutput(GPIOB, LED_PIN_22_PIN |
+		GPIO_GRAY_ADDRESS_PIN_AD0_PIN |
+		GPIO_GRAY_ADDRESS_PIN_AD1_PIN |
+		GPIO_GRAY_ADDRESS_PIN_AD2_PIN |
 		GPIO_TB6612_PIN_AIN1_PIN |
 		GPIO_TB6612_PIN_AIN2_PIN |
 		GPIO_TB6612_PIN_BIN2_PIN);
-    DL_GPIO_setLowerPinsPolarity(GPIOB, DL_GPIO_PIN_4_EDGE_FALL);
-    DL_GPIO_clearInterruptStatus(GPIOB, GPIO_MPU6050_INT_PIN_MPU6050_INT_PIN);
-    DL_GPIO_enableInterrupt(GPIOB, GPIO_MPU6050_INT_PIN_MPU6050_INT_PIN);
 
 }
 
@@ -421,34 +419,6 @@ SYSCONFIG_WEAK void SYSCFG_DL_TIMER_0_init(void) {
 }
 
 
-static const DL_I2C_ClockConfig gI2C_0ClockConfig = {
-    .clockSel = DL_I2C_CLOCK_BUSCLK,
-    .divideRatio = DL_I2C_CLOCK_DIVIDE_1,
-};
-
-SYSCONFIG_WEAK void SYSCFG_DL_I2C_0_init(void) {
-
-    DL_I2C_setClockConfig(I2C_0_INST,
-        (DL_I2C_ClockConfig *) &gI2C_0ClockConfig);
-    DL_I2C_setAnalogGlitchFilterPulseWidth(I2C_0_INST,
-        DL_I2C_ANALOG_GLITCH_FILTER_WIDTH_50NS);
-    DL_I2C_enableAnalogGlitchFilter(I2C_0_INST);
-
-    /* Configure Controller Mode */
-    DL_I2C_resetControllerTransfer(I2C_0_INST);
-    /* Set frequency to 100000 Hz*/
-    DL_I2C_setTimerPeriod(I2C_0_INST, 39);
-    DL_I2C_setControllerTXFIFOThreshold(I2C_0_INST, DL_I2C_TX_FIFO_LEVEL_EMPTY);
-    DL_I2C_setControllerRXFIFOThreshold(I2C_0_INST, DL_I2C_RX_FIFO_LEVEL_BYTES_1);
-    DL_I2C_enableControllerClockStretching(I2C_0_INST);
-
-
-    /* Enable module */
-    DL_I2C_enableController(I2C_0_INST);
-
-
-}
-
 static const DL_UART_Main_ClockConfig gUART_0ClockConfig = {
     .clockSel    = DL_UART_MAIN_CLOCK_BUSCLK,
     .divideRatio = DL_UART_MAIN_CLOCK_DIVIDE_RATIO_1
@@ -483,5 +453,22 @@ SYSCONFIG_WEAK void SYSCFG_DL_UART_0_init(void)
 
 
     DL_UART_Main_enable(UART_0_INST);
+}
+
+/* ADC_GRAY Initialization */
+static const DL_ADC12_ClockConfig gADC_GRAYClockConfig = {
+    .clockSel       = DL_ADC12_CLOCK_ULPCLK,
+    .divideRatio    = DL_ADC12_CLOCK_DIVIDE_8,
+    .freqRange      = DL_ADC12_CLOCK_FREQ_RANGE_32_TO_40,
+};
+SYSCONFIG_WEAK void SYSCFG_DL_ADC_GRAY_init(void)
+{
+    DL_ADC12_setClockConfig(ADC_GRAY_INST, (DL_ADC12_ClockConfig *) &gADC_GRAYClockConfig);
+    DL_ADC12_configConversionMem(ADC_GRAY_INST, ADC_GRAY_ADCMEM_0,
+        DL_ADC12_INPUT_CHAN_4, DL_ADC12_REFERENCE_VOLTAGE_VDDA, DL_ADC12_SAMPLE_TIMER_SOURCE_SCOMP0, DL_ADC12_AVERAGING_MODE_DISABLED,
+        DL_ADC12_BURN_OUT_SOURCE_DISABLED, DL_ADC12_TRIGGER_MODE_AUTO_NEXT, DL_ADC12_WINDOWS_COMP_MODE_DISABLED);
+    DL_ADC12_setPowerDownMode(ADC_GRAY_INST,DL_ADC12_POWER_DOWN_MODE_MANUAL);
+    DL_ADC12_setSampleTime0(ADC_GRAY_INST,10);
+    DL_ADC12_enableConversions(ADC_GRAY_INST);
 }
 

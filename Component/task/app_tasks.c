@@ -1,118 +1,131 @@
-/**
- * @file    app_tasks.c
- * @brief   speed-only + 距离控制: FreeRTOS 任务入口、ISR 分发与应用层 API
- *
- * @details 已移除角度环 (yaw_loop_service / yaw_control / attitude_service
- *          / MPU6050)。控制链路：
- *            TIMER_0 (10ms) → speed_loop_task → speed_service → tb6612
- *
- *          距离控制为速度环上层监督（distance_task，10ms）：
- *            - distance_task 仅调用 distance_service 的周期入口；
- *            - service 层读取速度快照、执行距离算法并下发速度目标；
- *            - 到点 (0,0) 由速度环制动。
- *
- *          PB21 按键：空闲/到达时启动一次预设距离行驶；行驶中按下则中止。
- *          OLED 显示距离控制状态（行驶中/已到达）或速度快照（空闲时）。
- */
-
 #include "FreeRTOS.h"
+#include "queue.h"
 #include "task.h"
 #include "ti_msp_dl_config.h"
 #include "task/app_tasks.h"
-#include "led/led.h"
+#include "gray_sensor/gray_sensor.h"
 #include "led/key.h"
+#include "led/led.h"
 #include "oled/oled.h"
-#include "encoder/encoder.h"
-#include "service/speed_service.h"
-#include "service/distance_service.h"
-#include "common/util.h"
 #include "UART/uart0.h"
-#include <stdint.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
-/* ═══════════════════════════════════════════════════════════════════════════
- *  编译开关
- * ═══════════════════════════════════════════════════════════════════════════ */
-/** @brief 启用串口 DEBUG 任务：行驶时输出 travelled,remaining CSV，便于标定 */
-#define SPEED_DEBUG_PRINT_ENABLE  1
+#define CALIBRATION_FRAME_COUNT 200U
+#define CALIBRATION_OLED_PERIOD_MS 100U
 
-/* ═══════════════════════════════════════════════════════════════════════════
- *  距离控制预设参数（按键启动用；可按实测标定调整）
- * ═══════════════════════════════════════════════════════════════════════════ */
-/** 预设目标脉冲数：13200 = 输出轴 1 圈（440 脉冲/圈 × 30 减速比）。 */
-#define DEFAULT_DRIVE_COUNTS      5000
-/** 预设巡航速度 RPM（正=前进）。 */
-#define DEFAULT_CRUISE_RPM        20
-/** 制动余量脉冲：到 (target - brake_margin) 时下发 (0,0)。
- *  补偿匀速急停的惯性过冲，需实测标定。0 = 到点即停（最大过冲）。 */
-#define DEFAULT_BRAKE_MARGIN      1500
+typedef enum {
+    CAL_STATE_WAIT_WHITE = 0,
+    CAL_STATE_CAPTURE_WHITE,
+    CAL_STATE_WAIT_BLACK,
+    CAL_STATE_CAPTURE_BLACK,
+    CAL_STATE_DONE,
+    CAL_STATE_ERROR
+} calibration_state_t;
 
-/* ═══════════════════════════════════════════════════════════════════════════
- *  任务句柄与全局状态
- * ═══════════════════════════════════════════════════════════════════════════ */
-static TaskHandle_t g_speed_loop_task_handle = NULL;
+typedef struct {
+    calibration_state_t state;
+    uint16_t sample_count;
+    uint8_t valid_mask;
+    bool adc_ok;
+    uint16_t raw[GRAY_SENSOR_CHANNEL_COUNT];
+    uint16_t white_avg[GRAY_SENSOR_CHANNEL_COUNT];
+    uint16_t white_min[GRAY_SENSOR_CHANNEL_COUNT];
+    uint16_t white_max[GRAY_SENSOR_CHANNEL_COUNT];
+    uint16_t black_avg[GRAY_SENSOR_CHANNEL_COUNT];
+    uint16_t black_min[GRAY_SENSOR_CHANNEL_COUNT];
+    uint16_t black_max[GRAY_SENSOR_CHANNEL_COUNT];
+} calibration_snapshot_t;
 
-/* ═══════════════════════════════════════════════════════════════════════════
- *  对外 API
- * ═══════════════════════════════════════════════════════════════════════════ */
+typedef struct {
+    uint32_t sum[GRAY_SENSOR_CHANNEL_COUNT];
+    uint16_t min[GRAY_SENSOR_CHANNEL_COUNT];
+    uint16_t max[GRAY_SENSOR_CHANNEL_COUNT];
+    uint16_t count;
+} calibration_accumulator_t;
 
-bool app_tasks_set_wheel_speed_target(int32_t left_rpm, int32_t right_rpm)
+static TaskHandle_t g_calibration_task_handle = NULL;
+static QueueHandle_t g_calibration_snapshot_queue = NULL;
+
+static void accumulator_reset(calibration_accumulator_t *acc)
 {
-    /* 距离控制行驶期间拒绝外部速度目标，避免冲突。 */
-    if (distance_service_is_active_snapshot()) {
-        return false;
+    uint8_t channel;
+    memset(acc, 0, sizeof(*acc));
+    for (channel = 0U; channel < GRAY_SENSOR_CHANNEL_COUNT; channel++) {
+        acc->min[channel] = UINT16_MAX;
     }
-    return speed_service_set_target(left_rpm, right_rpm);
 }
 
-bool app_tasks_get_wheel_speed(app_wheel_speed_t *out)
+static void accumulator_add(calibration_accumulator_t *acc,
+                            const uint16_t raw[GRAY_SENSOR_CHANNEL_COUNT])
 {
-    speed_service_state_t state;
-
-    if (out == NULL || !speed_service_get_state(&state)) {
-        return false;
+    uint8_t channel;
+    for (channel = 0U; channel < GRAY_SENSOR_CHANNEL_COUNT; channel++) {
+        uint16_t value = raw[channel];
+        acc->sum[channel] += value;
+        if (value < acc->min[channel]) {
+            acc->min[channel] = value;
+        }
+        if (value > acc->max[channel]) {
+            acc->max[channel] = value;
+        }
     }
-    out->left_rpm = state.left_rpm;
-    out->right_rpm = state.right_rpm;
-    out->left_target_rpm = state.left_target_rpm;
-    out->right_target_rpm = state.right_target_rpm;
-    out->stopped = state.stopped;
-    return true;
+    acc->count++;
 }
 
-bool app_tasks_drive_distance(int32_t target_counts, int32_t cruise_rpm,
-                              int32_t brake_margin)
+static void accumulator_finish(const calibration_accumulator_t *acc,
+                               uint16_t avg[GRAY_SENSOR_CHANNEL_COUNT],
+                               uint16_t min[GRAY_SENSOR_CHANNEL_COUNT],
+                               uint16_t max[GRAY_SENSOR_CHANNEL_COUNT])
 {
-    return distance_service_start(target_counts, cruise_rpm, brake_margin);
-}
-
-bool app_tasks_abort_distance(void)
-{
-    return distance_service_abort();
-}
-
-bool app_tasks_get_distance_status(app_distance_status_t *out)
-{
-    distance_service_state_t state;
-
-    if (out == NULL || !distance_service_get_state(&state)) {
-        return false;
+    uint8_t channel;
+    if (acc->count == 0U) {
+        return;
     }
-    out->target_counts    = state.target_counts;
-    out->travelled_counts = state.travelled_counts;
-    out->remaining_counts = state.remaining_counts;
-    out->cruise_rpm       = state.cruise_rpm;
-    out->active           = state.active;
-    out->reached          = state.reached;
-    return true;
+    for (channel = 0U; channel < GRAY_SENSOR_CHANNEL_COUNT; channel++) {
+        avg[channel] = (uint16_t)(acc->sum[channel] / acc->count);
+        min[channel] = acc->min[channel];
+        max[channel] = acc->max[channel];
+    }
 }
 
-/* ═══════════════════════════════════════════════════════════════════════════
- *  FreeRTOS 任务入口
- * ═══════════════════════════════════════════════════════════════════════════ */
+static uint8_t validate_calibration(const calibration_snapshot_t *snapshot)
+{
+    uint8_t channel;
+    uint8_t mask = 0U;
+    for (channel = 0U; channel < GRAY_SENSOR_CHANNEL_COUNT; channel++) {
+        uint16_t white = snapshot->white_avg[channel];
+        uint16_t black = snapshot->black_avg[channel];
+        if (white > black &&
+            (uint16_t)(white - black) >= GRAY_SENSOR_MIN_CALIBRATION_SPAN) {
+            mask |= (uint8_t)(1U << channel);
+        }
+    }
+    return mask;
+}
 
-/* LED 心跳任务 */
+static void publish_snapshot(const calibration_snapshot_t *snapshot)
+{
+    if (g_calibration_snapshot_queue != NULL) {
+        (void)xQueueOverwrite(g_calibration_snapshot_queue, snapshot);
+    }
+}
+
+static const char *state_name(calibration_state_t state)
+{
+    switch (state) {
+    case CAL_STATE_WAIT_WHITE:    return "WAIT WHITE";
+    case CAL_STATE_CAPTURE_WHITE: return "CAP WHITE";
+    case CAL_STATE_WAIT_BLACK:    return "WAIT BLACK";
+    case CAL_STATE_CAPTURE_BLACK: return "CAP BLACK";
+    case CAL_STATE_DONE:          return "CAL DONE";
+    case CAL_STATE_ERROR:         return "CAL ERROR";
+    default:                      return "UNKNOWN";
+    }
+}
+
 static void led_task(void *pvParameters)
 {
     (void)pvParameters;
@@ -122,10 +135,17 @@ static void led_task(void *pvParameters)
     }
 }
 
-/* 速度环任务：TIMER_0 10ms 驱动，speed_service 内部 5 分频。 */
-static void speed_loop_task(void *pvParameters)
+static void calibration_task(void *pvParameters)
 {
     (void)pvParameters;
+    calibration_snapshot_t snapshot = {0};
+    calibration_accumulator_t accumulator;
+    bool key_was = false;
+
+    snapshot.state = CAL_STATE_WAIT_WHITE;
+    snapshot.adc_ok = true;
+    accumulator_reset(&accumulator);
+    publish_snapshot(&snapshot);
 
     NVIC_SetPriority(TIMER_0_INST_INT_IRQN, 3);
     NVIC_ClearPendingIRQ(TIMER_0_INST_INT_IRQN);
@@ -134,175 +154,244 @@ static void speed_loop_task(void *pvParameters)
 
     for (;;) {
         (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        speed_service_step_10ms();
-    }
-}
 
-/* 距离控制任务：仅提供 10ms 调度，服务层负责命令、状态和速度环适配。 */
-static void distance_task(void *pvParameters)
-{
-    (void)pvParameters;
-
-    for (;;) {
-        distance_service_step_10ms();
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-}
-
-uint32_t gear[7] = {0, 30, 200, 400, -20, -150, -400};
-static int32_t  g_speed_gear_idx = 0;
-/* PB21 按键任务：按下一次切换到下一速度档位。序列 0→30→60→90→120→150→0 */
-static void speed_key_task(void *pvParameters)
-{
-    (void)pvParameters;
-    bool key_was = false;
-
-    for (;;) {
+        bool scan_ok = gray_sensor_scan_raw(snapshot.raw);
+        snapshot.adc_ok = scan_ok;
         bool key_now = key_read_user();
+        bool key_pressed = key_now && !key_was;
+        key_was = key_now;
 
-        if (key_now && !key_was) {
-            g_speed_gear_idx++;
-            if (g_speed_gear_idx >= 7) {
-                g_speed_gear_idx = 0;
-            }
-            (void)app_tasks_set_wheel_speed_target(gear[g_speed_gear_idx], gear[g_speed_gear_idx]);
+        if (!scan_ok) {
+            snapshot.state = CAL_STATE_ERROR;
+            snapshot.sample_count = 0U;
+            snapshot.valid_mask = 0U;
+            publish_snapshot(&snapshot);
+            continue;
         }
 
-        key_was = key_now;
-        vTaskDelay(pdMS_TO_TICKS(10));
+        switch (snapshot.state) {
+        case CAL_STATE_WAIT_WHITE:
+            if (key_pressed) {
+                accumulator_reset(&accumulator);
+                snapshot.sample_count = 0U;
+                snapshot.state = CAL_STATE_CAPTURE_WHITE;
+            }
+            break;
+
+        case CAL_STATE_CAPTURE_WHITE:
+            accumulator_add(&accumulator, snapshot.raw);
+            snapshot.sample_count = accumulator.count;
+            if (accumulator.count >= CALIBRATION_FRAME_COUNT) {
+                accumulator_finish(&accumulator,
+                                   snapshot.white_avg,
+                                   snapshot.white_min,
+                                   snapshot.white_max);
+                snapshot.sample_count = 0U;
+                snapshot.state = CAL_STATE_WAIT_BLACK;
+            }
+            break;
+
+        case CAL_STATE_WAIT_BLACK:
+            if (key_pressed) {
+                accumulator_reset(&accumulator);
+                snapshot.sample_count = 0U;
+                snapshot.state = CAL_STATE_CAPTURE_BLACK;
+            }
+            break;
+
+        case CAL_STATE_CAPTURE_BLACK:
+            accumulator_add(&accumulator, snapshot.raw);
+            snapshot.sample_count = accumulator.count;
+            if (accumulator.count >= CALIBRATION_FRAME_COUNT) {
+                accumulator_finish(&accumulator,
+                                   snapshot.black_avg,
+                                   snapshot.black_min,
+                                   snapshot.black_max);
+                snapshot.valid_mask = validate_calibration(&snapshot);
+                snapshot.sample_count = 0U;
+                snapshot.state = (snapshot.valid_mask == 0xFFU) ?
+                                 CAL_STATE_DONE : CAL_STATE_ERROR;
+            }
+            break;
+
+        case CAL_STATE_DONE:
+        case CAL_STATE_ERROR:
+            if (key_pressed) {
+                calibration_snapshot_t restart = {0};
+                restart.state = CAL_STATE_WAIT_WHITE;
+                restart.adc_ok = true;
+                snapshot = restart;
+                accumulator_reset(&accumulator);
+            }
+            break;
+
+        default:
+            snapshot.state = CAL_STATE_ERROR;
+            break;
+        }
+
+        publish_snapshot(&snapshot);
     }
+}
+
+static void oled_show_values(const char *title,
+                             const uint16_t values[GRAY_SENSOR_CHANNEL_COUNT])
+{
+    OLED_vsprint(0, 0, 12, "%s", title);
+    OLED_vsprint(0, 12, 12, "1:%4u 2:%4u", values[0], values[1]);
+    OLED_vsprint(0, 24, 12, "3:%4u 4:%4u", values[2], values[3]);
+    OLED_vsprint(0, 36, 12, "5:%4u 6:%4u", values[4], values[5]);
+    OLED_vsprint(0, 48, 12, "7:%4u 8:%4u", values[6], values[7]);
 }
 
 static void oled_task(void *pvParameters)
 {
     (void)pvParameters;
-    app_wheel_speed_t ws;
-    uint16_t clear_count = 99;
+    calibration_snapshot_t snapshot = {0};
+    uint8_t done_page = 0U;
+    uint8_t page_ticks = 0U;
 
     OLED_Init();
     OLED_Clear();
-    OLED_vsprint(0, 0, 16, "Speed-Only Init");
+    OLED_vsprint(0, 0, 16, "Gray Cal Init");
     OLED_Refresh();
 
     for (;;) {
-        bool valid = app_tasks_get_wheel_speed(&ws);
-
-        clear_count++;
-        if (clear_count >= 100) {
+        if (g_calibration_snapshot_queue != NULL &&
+            xQueuePeek(g_calibration_snapshot_queue, &snapshot, 0) == pdPASS) {
             OLED_Clear();
-            clear_count = 0;
+            if (snapshot.state == CAL_STATE_CAPTURE_WHITE ||
+                snapshot.state == CAL_STATE_CAPTURE_BLACK) {
+                OLED_vsprint(0, 0, 12, "%s %3u/200",
+                             state_name(snapshot.state), snapshot.sample_count);
+                OLED_vsprint(0, 12, 12, "1:%4u 2:%4u", snapshot.raw[0], snapshot.raw[1]);
+                OLED_vsprint(0, 24, 12, "3:%4u 4:%4u", snapshot.raw[2], snapshot.raw[3]);
+                OLED_vsprint(0, 36, 12, "5:%4u 6:%4u", snapshot.raw[4], snapshot.raw[5]);
+                OLED_vsprint(0, 48, 12, "7:%4u 8:%4u", snapshot.raw[6], snapshot.raw[7]);
+            } else if (snapshot.state == CAL_STATE_WAIT_BLACK) {
+                oled_show_values("WHITE DONE/PB21", snapshot.white_avg);
+            } else if (snapshot.state == CAL_STATE_DONE) {
+                if (done_page == 0U) {
+                    oled_show_values("DONE WHITE", snapshot.white_avg);
+                } else {
+                    oled_show_values("DONE BLACK", snapshot.black_avg);
+                }
+            } else if (snapshot.state == CAL_STATE_ERROR) {
+                OLED_vsprint(0, 0, 12, "CAL ERROR PB21");
+                OLED_vsprint(0, 12, 12, "ADC:%s MASK:%02X",
+                             snapshot.adc_ok ? "OK" : "FAIL",
+                             snapshot.valid_mask);
+                OLED_vsprint(0, 24, 12, "Check OUT/line");
+                OLED_vsprint(0, 36, 12, "W must > B");
+                OLED_vsprint(0, 48, 12, "span >= %u", GRAY_SENSOR_MIN_CALIBRATION_SPAN);
+            } else {
+                OLED_vsprint(0, 0, 12, "WAIT WHITE");
+                OLED_vsprint(0, 12, 12, "Place all white");
+                OLED_vsprint(0, 24, 12, "Press PB21");
+                OLED_vsprint(0, 36, 12, "OUT:PB25 A0_4");
+                OLED_vsprint(0, 48, 12, "Motor disabled");
+            }
+            OLED_Refresh();
+
+            page_ticks++;
+            if (page_ticks >= 10U) {
+                page_ticks = 0U;
+                done_page ^= 1U;
+            }
         }
-
-        if (!valid) {
-            OLED_vsprint(0, 0, 16, "wait speed init");
-            OLED_vsprint(0, 16, 16, "spd loop init..");
-        } else {
-            int32_t la = util_abs_i32(ws.left_rpm);
-            int32_t ra = util_abs_i32(ws.right_rpm);
-            int32_t lta = util_abs_i32(ws.left_target_rpm);
-            char ls = (ws.left_rpm < 0) ? '-' : ' ';
-            char rs = (ws.right_rpm < 0) ? '-' : ' ';
-
-            OLED_vsprint(0, 0, 16, "L:%c%3ld R:%c%3ld",
-                         ls, (long)la, rs, (long)ra);
-            OLED_vsprint(0, 16, 16, "LT:%4ld RT:%4ld",
-                         (long)ws.left_target_rpm, (long)ws.right_target_rpm);
-            OLED_vsprint(0, 32, 16, "Gear:%ldRPM [%ld]",
-                         (long)gear[g_speed_gear_idx], (long)g_speed_gear_idx);
-            OLED_vsprint(0, 48, 16, "%s", ws.stopped ? "STOPPED" : "RUNNING ");
-        }
-
-        OLED_Refresh();
-        vTaskDelay(pdMS_TO_TICKS(200));
+        vTaskDelay(pdMS_TO_TICKS(CALIBRATION_OLED_PERIOD_MS));
     }
 }
 
-/* 串口 DEBUG 任务：行驶时输出 travelled,remaining CSV，便于标定 brake_margin。
- *  空闲时输出左右轮 RPM。设 SPEED_DEBUG_PRINT_ENABLE=0 可关闭。 */
-#if SPEED_DEBUG_PRINT_ENABLE
-static void debug_print(void *pvParameters)
+static void uart_print_array(const char *name,
+                             const uint16_t values[GRAY_SENSOR_CHANNEL_COUNT])
+{
+    char buffer[192];
+    snprintf(buffer, sizeof(buffer),
+             "%s,%u,%u,%u,%u,%u,%u,%u,%u\r\n",
+             name, values[0], values[1], values[2], values[3],
+             values[4], values[5], values[6], values[7]);
+    uart0_sendStr(buffer);
+}
+
+static void uart_result_task(void *pvParameters)
 {
     (void)pvParameters;
-    app_distance_status_t ds;
-    app_wheel_speed_t ws;
-    char buf[128];
+    calibration_snapshot_t snapshot = {0};
+    calibration_state_t last_state = (calibration_state_t)0xFF;
+    char buffer[256];
 
     for (;;) {
-        if (app_tasks_get_wheel_speed(&ws)) {
-            snprintf(buf, sizeof(buf), "S,%ld,%ld\r\n",
-                     (long)ws.left_rpm, (long)ws.right_rpm);
-            uart0_sendStr(buf);
+        if (g_calibration_snapshot_queue != NULL &&
+            xQueuePeek(g_calibration_snapshot_queue, &snapshot, 0) == pdPASS &&
+            snapshot.state != last_state) {
+            snprintf(buffer, sizeof(buffer), "CAL state=%s count=%u mask=%02X adc=%u\r\n",
+                     state_name(snapshot.state), snapshot.sample_count,
+                     snapshot.valid_mask, snapshot.adc_ok ? 1U : 0U);
+            uart0_sendStr(buffer);
+
+            if (snapshot.state == CAL_STATE_WAIT_BLACK) {
+                uart_print_array("WHITE_AVG", snapshot.white_avg);
+                uart_print_array("WHITE_MIN", snapshot.white_min);
+                uart_print_array("WHITE_MAX", snapshot.white_max);
+            } else if (snapshot.state == CAL_STATE_DONE ||
+                       snapshot.state == CAL_STATE_ERROR) {
+                uart_print_array("WHITE_AVG", snapshot.white_avg);
+                uart_print_array("WHITE_MIN", snapshot.white_min);
+                uart_print_array("WHITE_MAX", snapshot.white_max);
+                uart_print_array("BLACK_AVG", snapshot.black_avg);
+                uart_print_array("BLACK_MIN", snapshot.black_min);
+                uart_print_array("BLACK_MAX", snapshot.black_max);
+                snprintf(buffer, sizeof(buffer),
+                         "static const uint16_t gray_white[8] = {%uU,%uU,%uU,%uU,%uU,%uU,%uU,%uU};\r\n",
+                         snapshot.white_avg[0], snapshot.white_avg[1],
+                         snapshot.white_avg[2], snapshot.white_avg[3],
+                         snapshot.white_avg[4], snapshot.white_avg[5],
+                         snapshot.white_avg[6], snapshot.white_avg[7]);
+                uart0_sendStr(buffer);
+                snprintf(buffer, sizeof(buffer),
+                         "static const uint16_t gray_black[8] = {%uU,%uU,%uU,%uU,%uU,%uU,%uU,%uU};\r\n",
+                         snapshot.black_avg[0], snapshot.black_avg[1],
+                         snapshot.black_avg[2], snapshot.black_avg[3],
+                         snapshot.black_avg[4], snapshot.black_avg[5],
+                         snapshot.black_avg[6], snapshot.black_avg[7]);
+                uart0_sendStr(buffer);
+            }
+            last_state = snapshot.state;
         }
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
-#endif
 
-/* ═══════════════════════════════════════════════════════════════════════════
- *  任务创建与启动
- * ═══════════════════════════════════════════════════════════════════════════ */
 void app_tasks_start(void)
 {
-    if (!speed_service_init()) {
+    g_calibration_snapshot_queue =
+        xQueueCreate(1, sizeof(calibration_snapshot_t));
+    if (g_calibration_snapshot_queue == NULL) {
         while (1) {}
     }
 
-    if (!distance_service_init()) {
-        while (1) {}
-    }
-
-    xTaskCreate(led_task,          "LED",      128, NULL, 1, NULL);
-    xTaskCreate(speed_loop_task,   "SPD_LOOP", 512, NULL, 3,
-                &g_speed_loop_task_handle);
-    xTaskCreate(distance_task,     "DIST",     384, NULL, 4, NULL);
-    xTaskCreate(speed_key_task, "DIST_KEY", 192, NULL, 2, NULL);
-    xTaskCreate(oled_task,         "OLED",     512, NULL, 1, NULL);
-#if SPEED_DEBUG_PRINT_ENABLE
-    xTaskCreate(debug_print,       "DEBUG",    512, NULL, 1, NULL);
-#endif
+    xTaskCreate(calibration_task, "GRAY_CAL", 512, NULL, 4,
+                &g_calibration_task_handle);
+    xTaskCreate(oled_task, "OLED", 512, NULL, 1, NULL);
+    xTaskCreate(uart_result_task, "CAL_UART", 512, NULL, 1, NULL);
+    xTaskCreate(led_task, "LED", 128, NULL, 1, NULL);
 
     vTaskStartScheduler();
     while (1) {}
 }
 
-/* ═══════════════════════════════════════════════════════════════════════════
- *  ISR 分发
- * ═══════════════════════════════════════════════════════════════════════════ */
-
-/* GROUP1: 右轮编码器 GPIO 双边沿中断 (MPU6050 已移除) */
-void GROUP1_IRQHandler(void)
-{
-    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-
-    if (encoder_right_int_is_pending()) {
-        encoder_right_irq_handler();
-    }
-
-    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
-}
-
-/* TIMER_0 10ms 节拍 → 唤醒速度环 */
 void TIMER_0_INST_IRQHandler(void)
 {
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-
-    switch (DL_TimerG_getPendingInterrupt(TIMER_0_INST)) {
-    case DL_TIMER_IIDX_ZERO:
-        if (g_speed_loop_task_handle != NULL) {
-            vTaskNotifyGiveFromISR(g_speed_loop_task_handle,
-                                   &xHigherPriorityTaskWoken);
-        }
-        break;
-    default:
-        break;
+    if (DL_TimerG_getPendingInterrupt(TIMER_0_INST) == DL_TIMER_IIDX_ZERO &&
+        g_calibration_task_handle != NULL) {
+        vTaskNotifyGiveFromISR(g_calibration_task_handle,
+                               &xHigherPriorityTaskWoken);
     }
-
     portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
 }
 
-/* ═══════════════════════════════════════════════════════════════════════════
- *  FreeRTOS 钩子
- * ═══════════════════════════════════════════════════════════════════════════ */
 void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
 {
     (void)xTask;
@@ -315,7 +404,6 @@ void vApplicationGetIdleTaskMemory(StaticTask_t **ppxIdleTaskTCBBuffer,
 {
     static StaticTask_t xIdleTaskTCB;
     static StackType_t uxIdleTaskStack[configMINIMAL_STACK_SIZE];
-
     *ppxIdleTaskTCBBuffer = &xIdleTaskTCB;
     *ppxIdleTaskStackBuffer = uxIdleTaskStack;
     *pulIdleTaskStackSize = configMINIMAL_STACK_SIZE;
@@ -326,7 +414,6 @@ void vApplicationGetTimerTaskMemory(StaticTask_t **ppxTimerTaskTCBBuffer,
 {
     static StaticTask_t xTimerTaskTCB;
     static StackType_t uxTimerTaskStack[configTIMER_TASK_STACK_DEPTH];
-
     *ppxTimerTaskTCBBuffer = &xTimerTaskTCB;
     *ppxTimerTaskStackBuffer = uxTimerTaskStack;
     *pulTimerTaskStackSize = configTIMER_TASK_STACK_DEPTH;
