@@ -6,6 +6,16 @@
  * 本层只负责命令/状态队列、灰度采样、编码器定距、故障监督和速度目标
  * 下发。判线、PD、丢线重捕、弯道调速、左右轮合成与整形全部由
  * line_tracking_control纯算法完成。所有参数集中在line_tracking_config.h。
+ *
+ * 每个10ms周期的数据流：
+ * @code
+ * command queue + gray_sensor + speed snapshot
+ *       -> distance/safety checks
+ *       -> line_tracking_control_update
+ *       -> speed_service target queue
+ *       -> state snapshot queue
+ * @endcode
+ * service不保存任何PID或弯道调参副本，避免control与service参数漂移。
  */
 #include "service/line_tracking_service.h"
 #include "control/distance_control.h"
@@ -17,9 +27,10 @@
 #include <stddef.h>
 #include <string.h>
 
+/** service内部一次性命令类型；长度1队列只保留调用者最新意图。 */
 typedef enum {
-    LINE_TRACK_CMD_START = 0,
-    LINE_TRACK_CMD_ABORT
+    LINE_TRACK_CMD_START = 0, /**< 开始一段新的定距循迹 */
+    LINE_TRACK_CMD_ABORT     /**< 用户主动中止，不作为故障 */
 } line_tracking_cmd_type_t;
 
 /** 长度1命令队列中的消息；START一次性携带全部循线运行参数。 */
@@ -29,21 +40,31 @@ typedef struct {
     int32_t base_rpm;      /* 两轮公共基础速度，不包含循线差速 */
 } line_tracking_cmd_t;
 
-static QueueHandle_t g_command_queue = NULL;
-static QueueHandle_t g_state_queue = NULL;
-static line_tracking_control_t g_line_control;
-static distance_control_t g_distance_control;
-static line_tracking_service_state_t g_state;
-static int32_t g_last_average_count = 0;
-static uint16_t g_no_progress_ticks = 0U;
-static uint32_t g_run_ticks = 0U;
+/* ========================================================================== */
+/* service私有对象：只有本模块的10ms入口会修改，其他任务通过队列访问         */
+/* ========================================================================== */
 
+static QueueHandle_t g_command_queue = NULL; /**< START/ABORT长度1覆盖队列 */
+static QueueHandle_t g_state_queue = NULL;   /**< 最新状态长度1覆盖队列 */
+static line_tracking_control_t g_line_control; /**< 纯循迹控制器实例 */
+static distance_control_t g_distance_control; /**< 编码器距离监督实例 */
+static line_tracking_service_state_t g_state; /**< 下次发布的状态工作副本 */
+static int32_t g_last_average_count = 0;      /**< 上周期左右累计计数平均值 */
+static uint16_t g_no_progress_ticks = 0U;     /**< 连续无编码器进度周期 */
+static uint32_t g_run_ticks = 0U;             /**< 本次运行总10ms周期 */
+
+/** 左右编码器累计计数取平均，使用int64_t避免求和溢出。 */
 static int32_t average_count(const speed_service_state_t *speed)
 {
     return (int32_t)(((int64_t)speed->left_count + speed->right_count) / 2);
 }
 
-/** 将本周期传感器、外环和距离状态原子覆盖到只读快照队列。 */
+/**
+ * @brief 汇总传感器、control和距离状态，并原子覆盖最新快照。
+ * @details 灰度原始值/强度始终更新，便于停车时观察传感器；只有active且
+ * output_valid时才覆盖base/turn等运动输出，防止stop_tracking刚清零后
+ * 又被本函数收到的旧局部line结果恢复成非零。
+ */
 static void publish_state(const gray_sensor_data_t *sensor,
                           const line_tracking_output_t *line)
 {
@@ -76,7 +97,15 @@ static void publish_state(const gray_sensor_data_t *sensor,
     (void)xQueueOverwrite(g_state_queue, &g_state);
 }
 
-/** 统一结束循迹；只在持有循迹速度目标时下发一次(0,0)。 */
+/**
+ * @brief 统一处理正常到达、用户中止和故障退出。
+ * @param fault   NONE=正常退出；其他值先锁存speed_service ESTOP
+ * @param reached true=达到定距目标，保留distance reached状态
+ * @param aborted true=用户主动中止
+ *
+ * @note 只在原状态active时写一次(0,0)。停止态不能每10ms持续写零，
+ * 否则会覆盖其他运动模式之后下发的手动目标。
+ */
 static void stop_tracking(line_tracking_fault_t fault,
                           bool reached,
                           bool aborted)
@@ -103,6 +132,10 @@ static void stop_tracking(line_tracking_fault_t fault,
     g_state.reacquire_blending = false;
     g_state.output_valid = false;
 }
+
+/* ========================================================================== */
+/* 对外生命周期与命令API                                                    */
+/* ========================================================================== */
 
 bool line_tracking_service_init(void)
 {
@@ -152,11 +185,16 @@ bool line_tracking_service_abort(void)
     return (xQueueOverwrite(g_command_queue, &command) == pdPASS);
 }
 
+/* ========================================================================== */
+/* 10ms主状态机：命令 -> 安全/距离 -> control -> 速度下发 -> 快照发布        */
+/* ========================================================================== */
+
 void line_tracking_service_step_10ms(void)
 {
     gray_sensor_data_t sensor = {0};
     line_tracking_output_t line = {0};
     speed_service_state_t speed = {0};
+    /* 每周期只采样一次；后续所有判断和control使用同一份时间一致快照。 */
     bool sensor_ok = gray_sensor_read(&sensor);
     bool speed_ok = speed_service_get_state(&speed);
     line_tracking_cmd_t command;
@@ -165,7 +203,8 @@ void line_tracking_service_step_10ms(void)
     g_state.turn_rpm = 0;
     g_state.output_valid = false;
 
-    /* 先处理一次性START/ABORT命令，再计算本周期外环输出。 */
+    /* 阶段1：先消费一次性命令。START只有通过速度、ADC和标定检查后
+     * 才启动distance/control，确保第一帧不会在无有效输入时驱动车轮。 */
     if (g_command_queue != NULL &&
         xQueueReceive(g_command_queue, &command, 0) == pdPASS) {
         if (command.type == LINE_TRACK_CMD_ABORT) {
@@ -197,6 +236,8 @@ void line_tracking_service_step_10ms(void)
         }
     }
 
+    /* 阶段2：active时按fail-fast顺序检查安全条件。任一分支停车后，
+     * 本周期不会继续调用control或下发非零目标。 */
     if (g_state.active) {
         int32_t current_average = speed_ok ? average_count(&speed) : 0;
         if (!speed_ok) {
@@ -217,12 +258,14 @@ void line_tracking_service_step_10ms(void)
                    !GRAY_SENSOR_CALIBRATION_READY) {
             stop_tracking(LINE_TRACK_FAULT_CALIBRATION, false, false);
         } else {
+            /* 阶段3：输入与距离均安全，才让纯control推进一个10ms周期。 */
             line_tracking_control_update(&g_line_control, &sensor, &line);
             if (line.stop_required) {
                 stop_tracking(line.sensor_valid ? LINE_TRACK_FAULT_LOST :
                               LINE_TRACK_FAULT_CALIBRATION,
                               false, false);
             } else {
+                /* control已完成base/turn合成与整形；service只转交最终轮速。 */
                 g_state.output_valid = true;
                 if (!speed_service_set_target(line.left_target_rpm,
                                               line.right_target_rpm)) {
@@ -232,6 +275,7 @@ void line_tracking_service_step_10ms(void)
             }
         }
 
+        /* 只有本周期仍active才更新进度基准；停车路径保留最终计数快照。 */
         if (g_state.active && speed_ok) {
             if (current_average != g_last_average_count) {
                 g_no_progress_ticks = 0U;
@@ -243,6 +287,7 @@ void line_tracking_service_step_10ms(void)
         line_tracking_control_preview(&sensor, &line);
     }
 
+    /* 阶段4：无论运行、停车还是故障，本周期最后都发布一次一致快照。 */
     publish_state(&sensor, &line);
 }
 

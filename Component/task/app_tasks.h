@@ -14,7 +14,12 @@
  *          无需感知 control/pid 各层的内部类型。
  *
  *          分层约定（详见 docs/灰度循迹工程总结.md）：
- *          app_tasks -> service(FreeRTOS 适配) -> control(纯算法) -> pid
+ *          app_tasks(调度/模式仲裁)
+ *              -> service(RTOS、硬件与安全)
+ *              -> control(纯算法) -> pid
+ *
+ *          app_tasks不计算循迹base/turn或左右轮目标；这些控制量由control
+ *          生成并由service下发，避免应用任务成为第二套控制策略入口。
  *
  *          使用示例：
  *          @code
@@ -58,9 +63,9 @@ typedef struct {
     int32_t remaining_counts;         /**< 剩余编码器计数 */
     int32_t line_position;            /**< 原始黑线加权位置（左负右正） */
     int32_t steering_error;           /**< 滤波后实际送入循迹 PID 的误差 */
-    int32_t base_rpm;                 /**< 两轮公共基础速度 (RPM) */
+    int32_t base_rpm;                 /**< 弯道调速后的当前公共基础速度 */
     int32_t turn_rpm;                 /**< 平滑后的循迹外环差速 (RPM) */
-    int32_t requested_turn_rpm;       /**< PID原始请求差速 (RPM) */
+    int32_t requested_turn_rpm;       /**< 重捕blend/通用slew前的请求差速 */
     uint32_t line_strength;           /**< 八路黑色强度总和 */
     uint16_t line_peak_strength;      /**< 单路最大黑色强度，无滞回 */
     uint8_t strong_channel_count;     /**< 明确黑色通道数，无滞回 */
@@ -68,7 +73,7 @@ typedef struct {
     bool active;                      /**< true=循迹运行中 */
     bool reached;                     /**< true=已到达目标距离并制动 */
     bool output_valid;                /**< true=本周期控制目标已成功下发 */
-    bool line_detected;               /**< true=本周期检测到黑线 */
+    bool line_detected;               /**< true=本周期强黑通道为1~4路 */
     bool reacquire_blending;          /**< true=重捕后的差速正在平滑 */
     line_tracking_fault_t fault;      /**< 当前故障码 */
     uint32_t control_overruns;        /**< 10ms 节拍通知积压累计次数 */
@@ -86,7 +91,8 @@ bool app_tasks_set_wheel_speed_target(int32_t left_rpm, int32_t right_rpm);
 /**
  * @brief  获取两轮速度快照。
  * @param  out  输出缓冲区（非空）
- * @return true=成功获取
+ * @return true=成功获取同一速度服务周期的目标与实测快照
+ * @note 只读接口，不触发编码器采样或PID更新。
  */
 bool app_tasks_get_wheel_speed(app_wheel_speed_t *out);
 
@@ -109,7 +115,8 @@ bool app_tasks_abort_line_tracking(void);
 /**
  * @brief  获取循迹状态快照（含节拍超期计数）。
  * @param  out  输出缓冲区（非空）
- * @return true=成功获取
+ * @return true=成功获取service快照并附加任务超期累计值
+ * @note 只读接口，可由OLED/UART等低优先级任务调用。
  */
 bool app_tasks_get_line_tracking_status(app_line_tracking_status_t *out);
 

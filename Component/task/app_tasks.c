@@ -16,7 +16,10 @@
  *          4. 仲裁手动/循迹两种运动模式，互斥写速度目标。
  *
  *          分层约定（详见 docs/灰度循迹工程总结.md）：
- *          app_tasks -> service(FreeRTOS 适配) -> control(纯算法) -> pid
+ *          app_tasks(任务调度/模式仲裁)
+ *              -> service(RTOS、硬件与安全)
+ *              -> control(纯算法) -> pid
+ *          本文件不计算灰度位置、base/turn或左右轮目标。
  *
  *          控制链路节拍（TIMG12 10ms 统一驱动）：
  *          TIMG12 -> TRACK -> SPD_LOOP
@@ -66,6 +69,7 @@ static TaskHandle_t g_speed_loop_task_handle = NULL;/* SPD_LOOP：由 TRACK 通�
 
 /* g_distance_preset_index 会被按键任务写、状态 getter 读，用临界区保护。 */
 static volatile uint8_t g_distance_preset_index = 0U;
+/* TRACK一次取到超过1个通知时，累计被丢弃的过期10ms控制周期数。 */
 static volatile uint32_t g_control_overruns = 0U;
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -101,7 +105,7 @@ bool app_tasks_set_wheel_speed_target(int32_t left_rpm, int32_t right_rpm)
 /**
  * @brief  启动"定距 + 灰度循线"。
  * @param  target_counts 本次运行的编码器目标计数，必须大于 0
- * @param  base_rpm      左右轮公共基础速度；循迹外环只输出差速修正
+ * @param  base_rpm      直线基础速度；control会据此规划弯速和左右轮目标
  * @return true=START 命令已投递
  * @note   对外只暴露"距离 + 基础速度"，其余参数集中在config头。
  *         新的显式START允许解除上一次故障的ESTOP。
@@ -265,6 +269,7 @@ static void tracking_task(void *pvParameters)
     DL_TimerG_startCounter(TIMER_0_INST);
 
     for (;;) {
+        /* pdTRUE一次清空累计通知。正常严格为1；由于无限等待不会返回0。 */
         uint32_t notify_count = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
         /* 积压控制周期已经过时，禁止补跑；立即锁存制动并让service
@@ -277,6 +282,7 @@ static void tracking_task(void *pvParameters)
             }
             line_tracking_service_step_10ms();
             if (g_speed_loop_task_handle != NULL) {
+                /* 即使外环超期也唤醒一次内环，使其立即消费ESTOP/零目标。 */
                 xTaskNotifyGive(g_speed_loop_task_handle);
             }
             continue;
@@ -313,9 +319,9 @@ static void tracking_task(void *pvParameters)
 /**
  * @brief  双轮速度内环任务。
  *
- * 正常情况下每次只收到 TRACK 发来的一个 10ms 通知。连续 30ms 无
- * 通知或一次取到多个通知均说明串级节拍异常，必须锁存 ESTOP 而不能
- * 压缩执行。
+ * 正常情况下每次只收到TRACK发来的一个10ms通知。等待30ms返回0表示
+ * 外环失联；一次取到大于1表示速度环自身阻塞并积压。两种情况都不能
+ * 补算或沿用旧PWM，统一锁存ESTOP并等待新的显式START解除。
  */
 static void speed_loop_task(void *pvParameters)
 {
@@ -324,6 +330,7 @@ static void speed_loop_task(void *pvParameters)
         uint32_t notify_count =
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(30));
         if (notify_count != 1U) {
+            /* notify_count==0为超时，>1为积压；均按节拍故障处理。 */
             speed_service_emergency_stop();
             continue;
         }
