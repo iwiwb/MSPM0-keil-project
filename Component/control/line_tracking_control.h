@@ -20,6 +20,8 @@ typedef struct {
     int32_t base_rpm;             /**< 本次启动基础速度，用于动态计算 turn 限幅 */
     int32_t turn_limit_override_rpm; /**< >0=固定限幅，0=按 base 动态计算 */
     int32_t deadband;             /**< 位置死区，|pos|<死区时 turn=0，抑制直线小摆动 */
+    int32_t position_filter_cutoff; /**< 小于此偏差时使用位置低通，0=关闭 */
+    int32_t filtered_position;    /**< 位置低通内部状态 */
     int32_t turn_slew_up_rpm;    /**< turn 幅值增大时每10ms最大变化量 */
     int32_t turn_slew_down_rpm;  /**< turn 减小/反向时每10ms最大变化量 */
     int32_t last_turn;            /**< 上周期有效 turn，丢线时复用以延续进弯动作 */
@@ -86,6 +88,13 @@ void line_tracking_control_set_turn_limit(line_tracking_control_t *ctx,
  */
 void line_tracking_control_set_deadband(line_tracking_control_t *ctx,
                                         int32_t deadband);
+
+/**
+ * @brief 设置位置低通滤波截止偏差。
+ * @param cutoff 小于此绝对偏差时滤波；0=关闭。
+ */
+void line_tracking_control_set_position_filter(line_tracking_control_t *ctx,
+                                               int32_t cutoff);
 
 /**
  * @brief 设置 turn 输出的非对称变化率限制。

@@ -18,6 +18,7 @@
 #define LINE_PID_KI_MILLI             0
 #define LINE_PID_KD_MILLI             10
 #define LINE_DEADBAND_DEFAULT         600
+#define LINE_POSITION_FILTER_CUTOFF   1500
 #define LINE_TURN_SLEW_UP_DEFAULT     8
 #define LINE_TURN_SLEW_DOWN_DEFAULT   8
 #define LINE_TURN_LIMIT_DEFAULT_RPM   25   /* init 默认，set_base_rpm 后动态更新 */
@@ -41,6 +42,8 @@ void line_tracking_control_init(line_tracking_control_t *ctx)
     ctx->kp_release_threshold = LINE_PID_KP_RELEASE_THRESHOLD;
     ctx->kp_high_active = false;
     ctx->deadband = LINE_DEADBAND_DEFAULT;
+    ctx->position_filter_cutoff = LINE_POSITION_FILTER_CUTOFF;
+    ctx->filtered_position = 0;
     ctx->turn_slew_up_rpm = LINE_TURN_SLEW_UP_DEFAULT;
     ctx->turn_slew_down_rpm = LINE_TURN_SLEW_DOWN_DEFAULT;
     ctx->base_rpm = 0;
@@ -58,6 +61,7 @@ void line_tracking_control_reset(line_tracking_control_t *ctx)
         return;
     }
     ctx->last_position = 0;
+    ctx->filtered_position = 0;
     ctx->last_turn = 0;
     ctx->kp_high_active = false;
     ctx->search_direction = 0;
@@ -132,6 +136,16 @@ void line_tracking_control_set_deadband(line_tracking_control_t *ctx,
     ctx->deadband = (deadband < 0) ? 0 : deadband;
 }
 
+void line_tracking_control_set_position_filter(line_tracking_control_t *ctx,
+                                               int32_t cutoff)
+{
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->position_filter_cutoff = (cutoff < 0) ? 0 : cutoff;
+    ctx->filtered_position = 0;
+}
+
 void line_tracking_control_set_turn_slew(line_tracking_control_t *ctx,
                                          int32_t rise_rpm,
                                          int32_t fall_rpm)
@@ -203,6 +217,16 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
         ctx->lost_ticks = 0U;
         ctx->last_position = position;
         ctx->line_ever_detected = true;
+
+        int32_t abs_position = (position < 0) ? -position : position;
+        if (ctx->position_filter_cutoff > 0 &&
+            abs_position < ctx->position_filter_cutoff) {
+            ctx->filtered_position =
+                (ctx->filtered_position + position) / 2;
+        } else {
+            ctx->filtered_position = position;
+        }
+        int32_t control_position = ctx->filtered_position;
         if (position < -128) {
             ctx->search_direction = -1;
         } else if (position > 128) {
@@ -210,8 +234,8 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
         }
         /* 正常循线只发布turn，不在纯算法层混入基础速度或轮速合成。 */
         out->line_detected = true;
-        out->position = position;
-        out->steering_error = -position;
+        out->position = position;  /* telemetry 保留原始位置 */
+        out->steering_error = -control_position;
 
         /* 分段 Kp：小偏差柔和回正，大偏差快速过弯；共用同一 PID
          * 状态，避免切换两个控制器时输出/历史误差跳变。 */
@@ -236,8 +260,8 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
                                                        out->steering_error);
         /* 死区：直线小偏差时目标 turn=0，但仍通过 slew 平滑回零，
          * 不 reset PID，保持状态连续，避免进出死区时 turn 跳变。 */
-        if (ctx->deadband > 0 && position < ctx->deadband &&
-            position > -ctx->deadband) {
+        if (ctx->deadband > 0 && control_position < ctx->deadband &&
+            control_position > -ctx->deadband) {
             requested_turn = 0;
         }
         out->turn_rpm = apply_turn_slew(ctx, requested_turn);

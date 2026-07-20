@@ -357,6 +357,11 @@ void line_tracking_service_set_deadband(int32_t deadband)
     line_tracking_control_set_deadband(&g_line_control, deadband);
 }
 
+void line_tracking_service_set_position_filter(int32_t cutoff)
+{
+    line_tracking_control_set_position_filter(&g_line_control, cutoff);
+}
+
 void line_tracking_service_set_turn_slew(int32_t rise_rpm,
                                          int32_t fall_rpm)
 {
