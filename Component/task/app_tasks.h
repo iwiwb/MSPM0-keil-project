@@ -59,11 +59,17 @@ typedef struct {
     int32_t line_position;            /**< 原始黑线加权位置（左负右正） */
     int32_t steering_error;           /**< 滤波后实际送入循迹 PID 的误差 */
     int32_t base_rpm;                 /**< 两轮公共基础速度 (RPM) */
-    int32_t turn_rpm;                 /**< 循迹外环差速修正量 (RPM) */
+    int32_t turn_rpm;                 /**< 平滑后的循迹外环差速 (RPM) */
+    int32_t requested_turn_rpm;       /**< PID原始请求差速 (RPM) */
+    uint32_t line_strength;           /**< 八路黑色强度总和 */
+    uint16_t line_peak_strength;      /**< 单路最大黑色强度，无滞回 */
+    uint8_t strong_channel_count;     /**< 明确黑色通道数，无滞回 */
+    uint8_t digital_mask;             /**< 八路二值掩码：1=白，0=黑 */
     bool active;                      /**< true=循迹运行中 */
     bool reached;                     /**< true=已到达目标距离并制动 */
     bool output_valid;                /**< true=本周期 base/turn 可供胶水层合成 */
     bool line_detected;               /**< true=本周期检测到黑线 */
+    bool reacquire_blending;          /**< true=重捕后的差速正在平滑 */
     line_tracking_fault_t fault;      /**< 当前故障码 */
     uint32_t control_overruns;        /**< 10ms 节拍通知积压累计次数 */
 } app_line_tracking_status_t;

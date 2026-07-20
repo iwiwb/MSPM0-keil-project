@@ -26,15 +26,19 @@ typedef struct {
     int32_t line_position;     /**< 黑线加权位置（左负右正，约 ±7×1024） */
     int32_t steering_error;    /**< PID 误差，等于 -line_position */
     int32_t base_rpm;          /**< 启动命令给定的基础速度 */
-    int32_t turn_rpm;          /**< 循迹外环输出的差速修正 */
-    uint32_t line_strength;    /**< 黑线强度总和 */
-    uint8_t digital_mask;      /**< 八路二值掩码：1=白底，0=黑线 */
+    int32_t turn_rpm;          /**< 平滑后的循迹外环差速修正 */
+    int32_t requested_turn_rpm; /**< PID原始请求差速 */
+    uint32_t line_strength;      /**< 八路黑色强度总和 */
+    uint16_t line_peak_strength; /**< 单路最大黑色强度，无滞回 */
+    uint8_t strong_channel_count; /**< 明确黑色通道数，无滞回 */
+    uint8_t digital_mask;        /**< 八路二值掩码：1=白底，0=黑线 */
     bool output_valid;         /**< true=本周期 base/turn 可供胶水层合成 */
     bool active;               /**< true=循迹运行中 */
     bool reached;              /**< true=已到达目标距离并制动 */
     bool aborted;              /**< true=用户主动中止 */
     bool sensor_valid;         /**< true=本帧传感器与标定均有效 */
     bool line_detected;        /**< true=本帧检测到黑线 */
+    bool reacquire_blending;   /**< true=重捕后的差速正在平滑 */
     line_tracking_fault_t fault; /**< 当前故障码 */
     uint16_t raw[GRAY_SENSOR_CHANNEL_COUNT];        /**< 原始 ADC 值 */
     uint16_t normalized[GRAY_SENSOR_CHANNEL_COUNT]; /**< 归一化值 */

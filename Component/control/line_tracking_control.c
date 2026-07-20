@@ -10,21 +10,24 @@
 #include <stddef.h>
 #include <string.h>
 
-/* 初始参数仅用于低速落地验证，后续在安全调试分支中实测整定。 */
-#define LINE_PID_KP_HIGH_MILLI        10
-#define LINE_PID_KP_LOW_MILLI         7
-#define LINE_PID_KP_SWITCH_THRESHOLD  3500
-#define LINE_PID_KP_RELEASE_THRESHOLD 2500
+/* 2026-07 A/B确认：原分支单一PD回正基本不摆动。
+ * 分段Kp、死区、位置低通和turn slew保留为在线实验能力，默认全部关闭。 */
+#define LINE_PID_KP_HIGH_MILLI        6
+#define LINE_PID_KP_LOW_MILLI         6
+#define LINE_PID_KP_SWITCH_THRESHOLD  0
+#define LINE_PID_KP_RELEASE_THRESHOLD 0
 #define LINE_PID_KI_MILLI             0
-#define LINE_PID_KD_MILLI             10
-#define LINE_DEADBAND_DEFAULT         600
-#define LINE_POSITION_FILTER_CUTOFF   1500
-#define LINE_TURN_SLEW_UP_DEFAULT     8
-#define LINE_TURN_SLEW_DOWN_DEFAULT   8
+#define LINE_PID_KD_MILLI             12
+#define LINE_DEADBAND_DEFAULT         0
+#define LINE_POSITION_FILTER_CUTOFF   0
+#define LINE_TURN_SLEW_UP_DEFAULT     0
+#define LINE_TURN_SLEW_DOWN_DEFAULT   0
 #define LINE_TURN_LIMIT_DEFAULT_RPM   25   /* init 默认，set_base_rpm 后动态更新 */
-#define LINE_STRENGTH_MIN             800U
 #define LINE_LOST_SEARCH_TICKS        500U
 #define LINE_LOST_SEARCH_TURN_RPM     12
+/* 重捕后200ms内限制所有差速变化，避免边缘碰线时单轮目标突跳。 */
+#define LINE_REACQUIRE_BLEND_STEP_RPM 3
+#define LINE_REACQUIRE_BLEND_TICKS    20U
 
 static const int8_t g_line_weights[GRAY_SENSOR_CHANNEL_COUNT] = {
     -7, -5, -3, -1, 1, 3, 5, 7
@@ -62,6 +65,8 @@ void line_tracking_control_reset(line_tracking_control_t *ctx)
     }
     ctx->last_position = 0;
     ctx->filtered_position = 0;
+    ctx->line_was_lost = false;
+    ctx->reacquire_blend_ticks = 0U;
     ctx->last_turn = 0;
     ctx->kp_high_active = false;
     ctx->search_direction = 0;
@@ -157,6 +162,20 @@ void line_tracking_control_set_turn_slew(line_tracking_control_t *ctx,
     ctx->turn_slew_down_rpm = (fall_rpm < 0) ? 0 : fall_rpm;
 }
 
+static int32_t approach_turn(int32_t current,
+                             int32_t requested,
+                             int32_t max_step)
+{
+    int32_t delta = requested - current;
+    if (delta > max_step) {
+        return current + max_step;
+    }
+    if (delta < -max_step) {
+        return current - max_step;
+    }
+    return requested;
+}
+
 static int32_t apply_turn_slew(line_tracking_control_t *ctx,
                                int32_t requested)
 {
@@ -188,6 +207,8 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
 {
     int64_t weighted_sum = 0;
     uint32_t strength_sum = 0U;
+    uint16_t peak_strength = 0U;
+    uint8_t strong_channel_count = 0U;
     uint8_t channel;
 
     if (out == NULL) {
@@ -207,11 +228,22 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
         uint32_t strength = GRAY_SENSOR_ADC_FULL_SCALE -
                             sensor->normalized[channel];
         strength_sum += strength;
+        if (strength > peak_strength) {
+            peak_strength = (uint16_t)strength;
+        }
+        if (strength >= LINE_TRACKING_CHANNEL_STRONG_MIN) {
+            strong_channel_count++;
+        }
         weighted_sum += (int64_t)strength * g_line_weights[channel] * 1024;
     }
     out->line_strength = strength_sum;
+    out->line_peak_strength = peak_strength;
+    out->strong_channel_count = strong_channel_count;
 
-    if (strength_sum >= LINE_STRENGTH_MIN) {
+    /* 使用无历史滞回的逐路强度判线：全白(0路强黑)和整片黑色/阴影
+     * (5~8路强黑)都不能当作“居中黑线”；正常线宽实测为2路强黑。 */
+    if (strong_channel_count > 0U &&
+        strong_channel_count <= LINE_TRACKING_STRONG_CHANNEL_MAX) {
         int32_t position = (int32_t)(weighted_sum / strength_sum);
 
         ctx->lost_ticks = 0U;
@@ -264,18 +296,38 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
             control_position > -ctx->deadband) {
             requested_turn = 0;
         }
+        out->requested_turn_rpm = requested_turn;
+        /* 边缘重捕第一帧既可能同向猛增，也可能随后反向。重捕后200ms内
+         * 对所有turn变化限速；正常循线仍保持原始PD的即时响应。 */
+        if (ctx->line_was_lost) {
+            ctx->reacquire_blend_ticks = LINE_REACQUIRE_BLEND_TICKS;
+            ctx->line_was_lost = false;
+        }
+        if (ctx->reacquire_blend_ticks > 0U) {
+            int32_t blended_turn = approach_turn(
+                ctx->last_turn, requested_turn,
+                LINE_REACQUIRE_BLEND_STEP_RPM);
+            if (blended_turn != requested_turn) {
+                requested_turn = blended_turn;
+                out->reacquire_blending = true;
+            }
+            ctx->reacquire_blend_ticks--;
+        }
         out->turn_rpm = apply_turn_slew(ctx, requested_turn);
         ctx->last_turn = out->turn_rpm;   /* 保存供丢线时复用 */
         return;
     }
 
     ctx->lost_ticks++;
+    ctx->line_was_lost = true;
+    ctx->reacquire_blend_ticks = 0U;
     out->position = ctx->last_position;
     out->steering_error = -ctx->last_position;
     /* 丢线时复用上一周期 turn，延续进弯动作。
      * 直角弯丢线时 last_position 的左右语义失效(黑线在前方)，
      * 按 position 算 turn 可能反向；复用上周期 turn 方向一定正确。 */
     out->turn_rpm = ctx->last_turn;
+    out->requested_turn_rpm = out->turn_rpm;
     pid_pos_reset(&ctx->steering_pid);
 
     if (ctx->lost_ticks > LINE_LOST_SEARCH_TICKS ||
@@ -288,9 +340,13 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
     if (ctx->search_direction == 0) {
         ctx->search_direction = 1;
     }
-    /* turn 已按 last_position 用 PID 计算，这里仅保证方向不为 0。 */
-    if (out->turn_rpm == 0) {
+    /* 丢线前 turn 可能很小，至少提升到搜索转向量，避免近似直行冲线。 */
+    int32_t abs_turn = (out->turn_rpm < 0) ?
+                       -out->turn_rpm : out->turn_rpm;
+    if (abs_turn < LINE_LOST_SEARCH_TURN_RPM) {
         out->turn_rpm = (ctx->search_direction < 0) ?
                         LINE_LOST_SEARCH_TURN_RPM : -LINE_LOST_SEARCH_TURN_RPM;
+        out->requested_turn_rpm = out->turn_rpm;
+        ctx->last_turn = out->turn_rpm;
     }
 }

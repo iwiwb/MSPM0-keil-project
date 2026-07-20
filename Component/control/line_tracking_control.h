@@ -10,6 +10,10 @@
 #include "gray_sensor/gray_sensor.h"
 #include "pid/pid.h"
 
+/* 实测全白单路强度<=417，正常/边缘黑线>=4091；控制态与预览共用。 */
+#define LINE_TRACKING_CHANNEL_STRONG_MIN 1000U
+#define LINE_TRACKING_STRONG_CHANNEL_MAX 4U
+
 typedef struct {
     pid_pos_t steering_pid;       /**< 转向位置式 PID 实例 */
     int32_t kp_high_milli;        /**< 大偏差 Kp ×1000 */
@@ -24,6 +28,8 @@ typedef struct {
     int32_t filtered_position;    /**< 位置低通内部状态 */
     int32_t turn_slew_up_rpm;    /**< turn 幅值增大时每10ms最大变化量 */
     int32_t turn_slew_down_rpm;  /**< turn 减小/反向时每10ms最大变化量 */
+    bool line_was_lost;           /**< 上周期是否丢线，用于重捕无扰切换 */
+    uint8_t reacquire_blend_ticks; /**< 重捕后差速平滑窗口剩余周期 */
     int32_t last_turn;            /**< 上周期有效 turn，丢线时复用以延续进弯动作 */
     int32_t last_position;        /**< 上一周期黑线位置，用于丢线方向搜索 */
     int8_t search_direction;      /**< 丢线搜索方向：+1/-1 */
@@ -35,9 +41,13 @@ typedef struct {
 typedef struct {
     int32_t position;       /**< 黑线加权位置，左负右正，范围约 ±7×1024 */
     int32_t steering_error; /**< PID 误差，等于 -position */
-    int32_t turn_rpm;       /**< 外环差速修正量，不包含基础速度 */
-    uint32_t line_strength; /**< 黑线强度总和，用于判别检测质量 */
-    bool sensor_valid;      /**< true=本帧传感器与标定均有效 */
+    int32_t turn_rpm;       /**< 平滑后的外环差速修正量，不包含基础速度 */
+    int32_t requested_turn_rpm; /**< PID原始请求差速，用于诊断重捕过渡 */
+    uint32_t line_strength;      /**< 八路黑色强度总和 */
+    uint16_t line_peak_strength; /**< 单路最大黑色强度，无滞回 */
+    uint8_t strong_channel_count; /**< 明确检测到黑色的通道数，无滞回 */
+    bool reacquire_blending;     /**< true=正在平滑重捕后的差速变化 */
+    bool sensor_valid;           /**< true=本帧传感器与标定均有效 */
     bool line_detected;     /**< true=本帧检测到黑线 */
     bool stop_required;     /**< true=丢线搜索超时，调用方应停车 */
 } line_tracking_output_t;

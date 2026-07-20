@@ -42,6 +42,7 @@ static int32_t g_requested_base_rpm = 0;
 static int32_t g_last_average_count = 0;
 static uint16_t g_no_progress_ticks = 0U;
 static uint16_t g_corner_recovery_ticks = 0U;
+static bool g_line_was_lost = false;
 static uint32_t g_run_ticks = 0U;
 
 /* 制动余量是定距实现细节，不通过上层启动API暴露。 */
@@ -51,15 +52,30 @@ static uint32_t g_run_ticks = 0U;
 /* 10ms节拍下：1秒无编码器进度、60秒最长运行时间。 */
 #define LINE_NO_PROGRESS_LIMIT_TICKS     100U
 #define LINE_MAX_RUN_TICKS               6000U
-/* 偏差 800~2500 时，基础速度从满速线性降到一半。 */
+/* 偏差 800~2500 时，基础速度从满速线性降到弯道速度。
+ * 调大可更快过弯，调小可更慢过弯；默认50%保持当前转弯速度。 */
+#define LINE_CORNER_SPEED_PERCENT          50
 #define LINE_SPEED_FULL_POSITION          800
-#define LINE_SPEED_HALF_POSITION         2500
-#define LINE_BASE_SLEW_RPM_PER_TICK        3
-#define LINE_CORNER_RECOVERY_TICKS        30U  /* 深弯后半速保持300ms */
+#define LINE_SPEED_CORNER_POSITION       2500
+#define LINE_BASE_ACCEL_RPM_PER_TICK         1  /* 出弯缓慢恢复，25->50需250ms */
+#define LINE_BASE_DECEL_RPM_PER_TICK         3  /* 进弯及时减速，50->25需90ms */
+#define LINE_CORNER_RECOVERY_TICKS         30U  /* 深弯后保持弯道速度300ms */
+
+#if LINE_CORNER_SPEED_PERCENT < 1 || LINE_CORNER_SPEED_PERCENT > 100
+#error "LINE_CORNER_SPEED_PERCENT must be in range 1..100"
+#endif
 
 static int32_t average_count(const speed_service_state_t *speed)
 {
     return (int32_t)(((int64_t)speed->left_count + speed->right_count) / 2);
+}
+
+/** 按宏定义比例计算深弯/丢线时的基础速度，至少保留1 RPM。 */
+static int32_t corner_base_target(int32_t requested_base)
+{
+    int32_t corner_base =
+        (requested_base * LINE_CORNER_SPEED_PERCENT) / 100;
+    return (corner_base < 1) ? 1 : corner_base;
 }
 
 /** 根据线偏差计算本周期期望基础速度，基础速度变化在调用方限速。 */
@@ -67,37 +83,34 @@ static int32_t tracking_base_target(int32_t requested_base,
                                     bool line_detected,
                                     int32_t position)
 {
-    int32_t half_base = requested_base / 2;
-    if (half_base < 1) {
-        half_base = 1;
-    }
+    int32_t corner_base = corner_base_target(requested_base);
     if (!line_detected) {
-        return half_base;
+        return corner_base;
     }
 
     int32_t abs_position = (position < 0) ? -position : position;
     if (abs_position <= LINE_SPEED_FULL_POSITION) {
         return requested_base;
     }
-    if (abs_position >= LINE_SPEED_HALF_POSITION) {
-        return half_base;
+    if (abs_position >= LINE_SPEED_CORNER_POSITION) {
+        return corner_base;
     }
 
-    int32_t span = LINE_SPEED_HALF_POSITION - LINE_SPEED_FULL_POSITION;
-    int32_t reduction = (requested_base - half_base) *
+    int32_t span = LINE_SPEED_CORNER_POSITION - LINE_SPEED_FULL_POSITION;
+    int32_t reduction = (requested_base - corner_base) *
                         (abs_position - LINE_SPEED_FULL_POSITION) / span;
     return requested_base - reduction;
 }
 
-/** 将基础速度向目标靠近，避免进/出弯突然加减速。 */
+/** 将基础速度向目标靠近：进弯及时减速，出弯更慢恢复以消除加速突变。 */
 static int32_t approach_base(int32_t current, int32_t target)
 {
     if (current < target) {
-        int32_t next = current + LINE_BASE_SLEW_RPM_PER_TICK;
+        int32_t next = current + LINE_BASE_ACCEL_RPM_PER_TICK;
         return (next > target) ? target : next;
     }
     if (current > target) {
-        int32_t next = current - LINE_BASE_SLEW_RPM_PER_TICK;
+        int32_t next = current - LINE_BASE_DECEL_RPM_PER_TICK;
         return (next < target) ? target : next;
     }
     return current;
@@ -116,11 +129,15 @@ static void publish_state(const gray_sensor_data_t *sensor,
     if (line != NULL) {
         g_state.line_position = line->position;
         g_state.steering_error = line->steering_error;
+        g_state.requested_turn_rpm = line->requested_turn_rpm;
+        g_state.reacquire_blending = line->reacquire_blending;
         /* stop_tracking已清零输出时，不允许局部line变量重新覆盖turn。 */
         if (g_state.active && g_state.output_valid) {
             g_state.turn_rpm = line->turn_rpm;
         }
         g_state.line_strength = line->line_strength;
+        g_state.line_peak_strength = line->line_peak_strength;
+        g_state.strong_channel_count = line->strong_channel_count;
         g_state.sensor_valid = line->sensor_valid;
         g_state.line_detected = line->line_detected;
     }
@@ -153,6 +170,8 @@ static void stop_tracking(line_tracking_fault_t fault,
     g_requested_base_rpm = 0;
     g_state.base_rpm = 0;
     g_state.turn_rpm = 0;
+    g_state.requested_turn_rpm = 0;
+    g_state.reacquire_blending = false;
     g_state.output_valid = false;
 }
 
@@ -175,6 +194,7 @@ bool line_tracking_service_init(void)
     g_last_average_count = 0;
     g_no_progress_ticks = 0U;
     g_corner_recovery_ticks = 0U;
+    g_line_was_lost = false;
     g_run_ticks = 0U;
     publish_state(NULL, NULL);
     return true;
@@ -243,6 +263,7 @@ void line_tracking_service_step_10ms(void)
             g_last_average_count = average_count(&speed);
             g_no_progress_ticks = 0U;
             g_corner_recovery_ticks = 0U;
+            g_line_was_lost = false;
             g_run_ticks = 0U;
             g_state.active = distance_control_is_active(&g_distance_control);
             g_state.reached = distance_control_is_reached(&g_distance_control);
@@ -279,11 +300,16 @@ void line_tracking_service_step_10ms(void)
                               LINE_TRACK_FAULT_CALIBRATION,
                               false, false);
             } else {
-                /* 深弯后保持半速一小段时间，避免刚抓线就重新加速造成回正摆动。 */
+                /* 丢线期间暂停恢复计时；重新捕线后从头保持弯道速度，
+                 * 避免边缘刚碰线便开始加速。深弯状态同样刷新保持时间。 */
                 int32_t abs_position = (line.position < 0) ?
                                        -line.position : line.position;
-                if (line.line_detected &&
-                    abs_position >= LINE_SPEED_HALF_POSITION) {
+                if (!line.line_detected) {
+                    g_line_was_lost = true;
+                    g_corner_recovery_ticks = LINE_CORNER_RECOVERY_TICKS;
+                } else if (g_line_was_lost ||
+                           abs_position >= LINE_SPEED_CORNER_POSITION) {
+                    g_line_was_lost = false;
                     g_corner_recovery_ticks = LINE_CORNER_RECOVERY_TICKS;
                 }
                 int32_t target_base = tracking_base_target(
@@ -291,9 +317,10 @@ void line_tracking_service_step_10ms(void)
                     line.line_detected,
                     line.position);
                 if (g_corner_recovery_ticks > 0U) {
-                    int32_t half_base = g_requested_base_rpm / 2;
-                    target_base = (half_base < 1) ? 1 : half_base;
-                    g_corner_recovery_ticks--;
+                    target_base = corner_base_target(g_requested_base_rpm);
+                    if (line.line_detected) {
+                        g_corner_recovery_ticks--;
+                    }
                 }
                 g_state.base_rpm = approach_base(g_state.base_rpm,
                                                   target_base);
@@ -308,12 +335,30 @@ void line_tracking_service_step_10ms(void)
             g_last_average_count = current_average;
         }
     } else {
-        /* 停止状态只发布原始预览，不推进PID、丢线计数或搜索状态。 */
+        /* 停止状态发布实时无滞回强度，便于安全地标定丢线阈值；
+         * 不调用控制器 update，避免推进PID、丢线计数或搜索状态。 */
         line.sensor_valid = sensor.adc_ok &&
                             sensor.valid_mask == 0xFFU &&
                             GRAY_SENSOR_CALIBRATION_READY;
+        if (line.sensor_valid) {
+            for (uint8_t channel = 0U;
+                 channel < GRAY_SENSOR_CHANNEL_COUNT;
+                 channel++) {
+                uint16_t strength = (uint16_t)(
+                    GRAY_SENSOR_ADC_FULL_SCALE - sensor.normalized[channel]);
+                line.line_strength += strength;
+                if (strength > line.line_peak_strength) {
+                    line.line_peak_strength = strength;
+                }
+                if (strength >= LINE_TRACKING_CHANNEL_STRONG_MIN) {
+                    line.strong_channel_count++;
+                }
+            }
+        }
         line.line_detected = line.sensor_valid &&
-                             sensor.digital_mask != 0xFFU;
+                             line.strong_channel_count > 0U &&
+                             line.strong_channel_count <=
+                                 LINE_TRACKING_STRONG_CHANNEL_MAX;
     }
 
     publish_state(&sensor, &line);
