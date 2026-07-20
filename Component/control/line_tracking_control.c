@@ -13,12 +13,13 @@
 /* 初始参数仅用于低速落地验证，后续在安全调试分支中实测整定。 */
 #define LINE_PID_KP_HIGH_MILLI        10
 #define LINE_PID_KP_LOW_MILLI         7
-#define LINE_PID_KP_SWITCH_THRESHOLD  2500
+#define LINE_PID_KP_SWITCH_THRESHOLD  3500
+#define LINE_PID_KP_RELEASE_THRESHOLD 2500
 #define LINE_PID_KI_MILLI             0
 #define LINE_PID_KD_MILLI             10
 #define LINE_DEADBAND_DEFAULT         600
-#define LINE_TURN_SLEW_UP_DEFAULT     12
-#define LINE_TURN_SLEW_DOWN_DEFAULT   4
+#define LINE_TURN_SLEW_UP_DEFAULT     8
+#define LINE_TURN_SLEW_DOWN_DEFAULT   8
 #define LINE_TURN_LIMIT_DEFAULT_RPM   25   /* init 默认，set_base_rpm 后动态更新 */
 #define LINE_STRENGTH_MIN             800U
 #define LINE_LOST_SEARCH_TICKS        500U
@@ -37,6 +38,8 @@ void line_tracking_control_init(line_tracking_control_t *ctx)
     ctx->kp_high_milli = LINE_PID_KP_HIGH_MILLI;
     ctx->kp_low_milli = LINE_PID_KP_LOW_MILLI;
     ctx->kp_switch_threshold = LINE_PID_KP_SWITCH_THRESHOLD;
+    ctx->kp_release_threshold = LINE_PID_KP_RELEASE_THRESHOLD;
+    ctx->kp_high_active = false;
     ctx->deadband = LINE_DEADBAND_DEFAULT;
     ctx->turn_slew_up_rpm = LINE_TURN_SLEW_UP_DEFAULT;
     ctx->turn_slew_down_rpm = LINE_TURN_SLEW_DOWN_DEFAULT;
@@ -56,6 +59,7 @@ void line_tracking_control_reset(line_tracking_control_t *ctx)
     }
     ctx->last_position = 0;
     ctx->last_turn = 0;
+    ctx->kp_high_active = false;
     ctx->search_direction = 0;
     ctx->lost_ticks = 0U;
     ctx->line_ever_detected = false;
@@ -99,6 +103,9 @@ void line_tracking_control_set_low_gain(line_tracking_control_t *ctx,
     }
     ctx->kp_low_milli = kp_low_milli;
     ctx->kp_switch_threshold = (threshold < 0) ? 0 : threshold;
+    ctx->kp_release_threshold = (ctx->kp_switch_threshold > 500) ?
+                                ctx->kp_switch_threshold - 500 : 0;
+    ctx->kp_high_active = false;
 }
 
 void line_tracking_control_set_turn_limit(line_tracking_control_t *ctx,
@@ -210,11 +217,17 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
          * 状态，避免切换两个控制器时输出/历史误差跳变。 */
         int32_t abs_error = (out->steering_error < 0) ?
                             -out->steering_error : out->steering_error;
-        int32_t selected_kp = ctx->kp_low_milli;
-        if (ctx->kp_switch_threshold <= 0 ||
-            abs_error >= ctx->kp_switch_threshold) {
-            selected_kp = ctx->kp_high_milli;
+        if (ctx->kp_switch_threshold <= 0) {
+            ctx->kp_high_active = true;
+        } else if (ctx->kp_high_active) {
+            if (abs_error < ctx->kp_release_threshold) {
+                ctx->kp_high_active = false;
+            }
+        } else if (abs_error >= ctx->kp_switch_threshold) {
+            ctx->kp_high_active = true;
         }
+        int32_t selected_kp = ctx->kp_high_active ?
+                              ctx->kp_high_milli : ctx->kp_low_milli;
         pid_pos_set_gain(&ctx->steering_pid,
                          selected_kp,
                          ctx->steering_pid.ki_milli,

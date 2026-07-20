@@ -14,7 +14,9 @@ typedef struct {
     pid_pos_t steering_pid;       /**< 转向位置式 PID 实例 */
     int32_t kp_high_milli;        /**< 大偏差 Kp ×1000 */
     int32_t kp_low_milli;         /**< 小偏差 Kp ×1000 */
-    int32_t kp_switch_threshold;  /**< 偏差绝对值阈值，超过后切大 Kp */
+    int32_t kp_switch_threshold;  /**< 进入高 Kp 的偏差阈值 */
+    int32_t kp_release_threshold; /**< 退出高 Kp 的偏差阈值 */
+    bool kp_high_active;          /**< 当前是否处于高 Kp 状态 */
     int32_t base_rpm;             /**< 本次启动基础速度，用于动态计算 turn 限幅 */
     int32_t turn_limit_override_rpm; /**< >0=固定限幅，0=按 base 动态计算 */
     int32_t deadband;             /**< 位置死区，|pos|<死区时 turn=0，抑制直线小摆动 */
@@ -64,7 +66,8 @@ void line_tracking_control_set_gain(line_tracking_control_t *ctx,
 /**
  * @brief 设置小偏差 Kp 与高低增益切换阈值。
  * @param kp_low_milli 小偏差 Kp ×1000
- * @param threshold    位置误差绝对值阈值，0=关闭分段增益
+ * @param threshold    进入高 Kp 的位置误差阈值，0=关闭分段增益
+ * @note 退出阈值比进入阈值低 500，避免出弯时反复切换。
  */
 void line_tracking_control_set_low_gain(line_tracking_control_t *ctx,
                                         int32_t kp_low_milli,
