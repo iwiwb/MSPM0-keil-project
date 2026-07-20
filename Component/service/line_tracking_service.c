@@ -37,7 +37,7 @@ static QueueHandle_t g_state_queue = NULL;
 static line_tracking_control_t g_line_control;
 static distance_control_t g_distance_control;
 static line_tracking_service_state_t g_state;
-/* 保存本次START给定的基础速度；短时丢线原地搜索时状态输出可临时置0。 */
+/* 保存本次 START 给定的基础速度；弯道/丢线时按策略平滑降速。 */
 static int32_t g_requested_base_rpm = 0;
 static int32_t g_last_average_count = 0;
 static uint16_t g_no_progress_ticks = 0U;
@@ -50,10 +50,55 @@ static uint32_t g_run_ticks = 0U;
 /* 10ms节拍下：1秒无编码器进度、60秒最长运行时间。 */
 #define LINE_NO_PROGRESS_LIMIT_TICKS     100U
 #define LINE_MAX_RUN_TICKS               6000U
+/* 偏差 1000~3500 时，基础速度从满速线性降到一半。 */
+#define LINE_SPEED_FULL_POSITION         1000
+#define LINE_SPEED_HALF_POSITION         3500
+#define LINE_BASE_SLEW_RPM_PER_TICK      2
 
 static int32_t average_count(const speed_service_state_t *speed)
 {
     return (int32_t)(((int64_t)speed->left_count + speed->right_count) / 2);
+}
+
+/** 根据线偏差计算本周期期望基础速度，基础速度变化在调用方限速。 */
+static int32_t tracking_base_target(int32_t requested_base,
+                                    bool line_detected,
+                                    int32_t position)
+{
+    int32_t half_base = requested_base / 2;
+    if (half_base < 1) {
+        half_base = 1;
+    }
+    if (!line_detected) {
+        return half_base;
+    }
+
+    int32_t abs_position = (position < 0) ? -position : position;
+    if (abs_position <= LINE_SPEED_FULL_POSITION) {
+        return requested_base;
+    }
+    if (abs_position >= LINE_SPEED_HALF_POSITION) {
+        return half_base;
+    }
+
+    int32_t span = LINE_SPEED_HALF_POSITION - LINE_SPEED_FULL_POSITION;
+    int32_t reduction = (requested_base - half_base) *
+                        (abs_position - LINE_SPEED_FULL_POSITION) / span;
+    return requested_base - reduction;
+}
+
+/** 将基础速度向目标靠近，避免进/出弯突然加减速。 */
+static int32_t approach_base(int32_t current, int32_t target)
+{
+    if (current < target) {
+        int32_t next = current + LINE_BASE_SLEW_RPM_PER_TICK;
+        return (next > target) ? target : next;
+    }
+    if (current > target) {
+        int32_t next = current - LINE_BASE_SLEW_RPM_PER_TICK;
+        return (next < target) ? target : next;
+    }
+    return current;
 }
 
 /** 将本周期传感器、外环和距离状态原子覆盖到只读快照队列。 */
@@ -230,13 +275,13 @@ void line_tracking_service_step_10ms(void)
                               LINE_TRACK_FAULT_CALIBRATION,
                               false, false);
             } else {
-                /*
-                 * base_rpm 正常循线保持 START 给定值；短时丢线时降到一半，
-                 * 既减速让弯道更可控，又不停顿(旧版降到0会顿挫)。
-                 */
-                g_state.base_rpm = line.line_detected ?
-                                   g_requested_base_rpm :
-                                   g_requested_base_rpm / 2;
+                /* 弯道/丢线时降低平移速度，出弯平滑恢复，减少回正过冲。 */
+                int32_t target_base = tracking_base_target(
+                    g_requested_base_rpm,
+                    line.line_detected,
+                    line.position);
+                g_state.base_rpm = approach_base(g_state.base_rpm,
+                                                  target_base);
                 g_state.output_valid = true;
             }
         }
