@@ -17,6 +17,7 @@
 #define LINE_PID_KI_MILLI             0
 #define LINE_PID_KD_MILLI             10
 #define LINE_DEADBAND_DEFAULT         600
+#define LINE_TURN_SLEW_DEFAULT_RPM    8
 #define LINE_TURN_LIMIT_DEFAULT_RPM   25   /* init 默认，set_base_rpm 后动态更新 */
 #define LINE_STRENGTH_MIN             800U
 #define LINE_LOST_SEARCH_TICKS        500U
@@ -36,6 +37,7 @@ void line_tracking_control_init(line_tracking_control_t *ctx)
     ctx->kp_low_milli = LINE_PID_KP_LOW_MILLI;
     ctx->kp_switch_threshold = LINE_PID_KP_SWITCH_THRESHOLD;
     ctx->deadband = LINE_DEADBAND_DEFAULT;
+    ctx->turn_slew_rpm = LINE_TURN_SLEW_DEFAULT_RPM;
     ctx->base_rpm = 0;
     pid_pos_init(&ctx->steering_pid,
                  ctx->kp_high_milli,
@@ -121,6 +123,31 @@ void line_tracking_control_set_deadband(line_tracking_control_t *ctx,
     ctx->deadband = (deadband < 0) ? 0 : deadband;
 }
 
+void line_tracking_control_set_turn_slew(line_tracking_control_t *ctx,
+                                         int32_t slew_rpm)
+{
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->turn_slew_rpm = (slew_rpm < 0) ? 0 : slew_rpm;
+}
+
+static int32_t apply_turn_slew(line_tracking_control_t *ctx,
+                               int32_t requested)
+{
+    if (ctx->turn_slew_rpm <= 0) {
+        return requested;
+    }
+    int32_t delta = requested - ctx->last_turn;
+    if (delta > ctx->turn_slew_rpm) {
+        return ctx->last_turn + ctx->turn_slew_rpm;
+    }
+    if (delta < -ctx->turn_slew_rpm) {
+        return ctx->last_turn - ctx->turn_slew_rpm;
+    }
+    return requested;
+}
+
 void line_tracking_control_update(line_tracking_control_t *ctx,
                                   const gray_sensor_data_t *sensor,
                                   line_tracking_output_t *out)
@@ -179,14 +206,15 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
                          selected_kp,
                          ctx->steering_pid.ki_milli,
                          ctx->steering_pid.kd_milli);
-        out->turn_rpm = pid_pos_compute_error(&ctx->steering_pid,
-                                              out->steering_error);
-        /* 死区：直线小偏差时不修正，抑制回正欠阻尼振荡引起的左右摆动。
-         * 不 reset PID，保持状态连续，避免进出死区时 turn 跳变激发振荡。 */
+        int32_t requested_turn = pid_pos_compute_error(&ctx->steering_pid,
+                                                       out->steering_error);
+        /* 死区：直线小偏差时目标 turn=0，但仍通过 slew 平滑回零，
+         * 不 reset PID，保持状态连续，避免进出死区时 turn 跳变。 */
         if (ctx->deadband > 0 && position < ctx->deadband &&
             position > -ctx->deadband) {
-            out->turn_rpm = 0;
+            requested_turn = 0;
         }
+        out->turn_rpm = apply_turn_slew(ctx, requested_turn);
         ctx->last_turn = out->turn_rpm;   /* 保存供丢线时复用 */
         return;
     }

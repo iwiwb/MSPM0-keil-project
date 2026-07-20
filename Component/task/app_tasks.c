@@ -455,6 +455,7 @@ static void cmd_help(void)
         "KPL <kp> <threshold>  set low-error Kp/threshold\r\n"
         "OUTL <rpm>           turn limit; 0=dynamic\r\n"
         "DBL <pos>            set position deadband\r\n"
+        "TSL <rpm>            set turn slew per 10ms (0=off)\r\n"
         "BASE <rpm>           set base speed\r\n"
         "DIST <counts>        set target distance\r\n"
         "START                start tracking(BASE+DIST)\r\n"
@@ -489,6 +490,9 @@ static void cmd_execute(char *line)
     } else if (strcmp(cmd, "DBL") == 0 && a1) {
         line_tracking_service_set_deadband(atoi(a1));
         uart0_sendStr("OK DBL\r\n");
+    } else if (strcmp(cmd, "TSL") == 0 && a1) {
+        line_tracking_service_set_turn_slew(atoi(a1));
+        uart0_sendStr("OK TSL\r\n");
     } else if (strcmp(cmd, "BASE") == 0 && a1) {
         g_tune_base_rpm = atoi(a1);
         uart0_sendStr("OK BASE\r\n");
