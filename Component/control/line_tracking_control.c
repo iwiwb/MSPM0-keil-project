@@ -1,61 +1,91 @@
 /**
  * @file line_tracking_control.c
- * @brief 八路灰度循线纯算法外环。
+ * @brief 八路灰度循迹纯控制算法。
  *
- * @details 本文件不依赖FreeRTOS、编码器或电机驱动，只把灰度位置误差
- * 转换为差速修正turn_rpm。基础速度和左右轮目标由上层设置与合成，结构
- * 对应“角度外环输出turn，速度内环接收base±turn”的串级控制边界。
+ * @details
+ * 本文件不依赖FreeRTOS、编码器、电机或速度服务。一次update完成：
+ * 灰度判线、转向PD、丢线重捕、弯道基础速度、左右轮合成和轮速整形。
+ * 所有可调参数集中在line_tracking_config.h。
  */
 #include "control/line_tracking_control.h"
+#include "control/line_tracking_config.h"
+#include "common/util.h"
 #include <stddef.h>
 #include <string.h>
 
-/* 2026-07 A/B确认：原分支单一PD回正基本不摆动。
- * 分段Kp、死区、位置低通和turn slew保留为在线实验能力，默认全部关闭。 */
-#define LINE_PID_KP_HIGH_MILLI        6
-#define LINE_PID_KP_LOW_MILLI         6
-#define LINE_PID_KP_SWITCH_THRESHOLD  0
-#define LINE_PID_KP_RELEASE_THRESHOLD 0
-#define LINE_PID_KI_MILLI             0
-#define LINE_PID_KD_MILLI             12
-#define LINE_DEADBAND_DEFAULT         0
-#define LINE_POSITION_FILTER_CUTOFF   0
-#define LINE_TURN_SLEW_UP_DEFAULT     0
-#define LINE_TURN_SLEW_DOWN_DEFAULT   0
-#define LINE_TURN_LIMIT_DEFAULT_RPM   25   /* init 默认，set_base_rpm 后动态更新 */
-#define LINE_LOST_SEARCH_TICKS        500U
-#define LINE_LOST_SEARCH_TURN_RPM     12
-/* 重捕后200ms内限制所有差速变化，避免边缘碰线时单轮目标突跳。 */
-#define LINE_REACQUIRE_BLEND_STEP_RPM 3
-#define LINE_REACQUIRE_BLEND_TICKS    20U
+/* ========================================================================== */
+/* 灰度帧分析：无状态，可同时供运行控制和停止态预览使用                       */
+/* ========================================================================== */
 
-static const int8_t g_line_weights[GRAY_SENSOR_CHANNEL_COUNT] = {
-    -7, -5, -3, -1, 1, 3, 5, 7
-};
+/** 八路物理顺序必须与AD0~AD2扫描顺序一致，数值来自统一配置。 */
+static const int8_t g_line_weights[GRAY_SENSOR_CHANNEL_COUNT] =
+    LINE_TRACKING_POSITION_WEIGHTS;
+
+/**
+ * @brief 从归一化灰度帧提取黑色强度、有效线标志和加权位置。
+ * @param sensor 输入灰度帧；要求ADC成功且八路标定均有效
+ * @param out    输出统计字段；调用者必须提前清零
+ * @return true=传感器帧结构有效；false=ADC或标定掩码无效
+ *
+ * @note strength=4095-normalized，黑色越深数值越大。逐路强黑数量为
+ * 1~4才认为看到了正常线；0路视为全白，5~8路视为过宽黑区/阴影。
+ */
+static bool analyze_sensor(const gray_sensor_data_t *sensor,
+                           line_tracking_output_t *out)
+{
+    int64_t weighted_sum = 0;
+    uint32_t strength_sum = 0U;
+
+    if (sensor == NULL || !sensor->adc_ok ||
+        sensor->valid_mask != 0xFFU) {
+        return false;
+    }
+    out->sensor_valid = true;
+
+    for (uint8_t channel = 0U;
+         channel < GRAY_SENSOR_CHANNEL_COUNT;
+         channel++) {
+        uint32_t strength = GRAY_SENSOR_ADC_FULL_SCALE -
+                            sensor->normalized[channel];
+        strength_sum += strength;
+        if (strength > out->line_peak_strength) {
+            out->line_peak_strength = (uint16_t)strength;
+        }
+        if (strength >= GRAY_SENSOR_LINE_STRONG_MIN) {
+            out->strong_channel_count++;
+        }
+        weighted_sum += (int64_t)strength * g_line_weights[channel] *
+                        LINE_TRACKING_POSITION_SCALE;
+    }
+    out->line_strength = strength_sum;
+
+    /* 0路强黑为全白，5~8路强黑为过宽黑区/阴影，均按丢线处理。 */
+    out->line_detected = out->strong_channel_count > 0U &&
+        out->strong_channel_count <= GRAY_SENSOR_LINE_STRONG_CHANNEL_MAX;
+    if (out->line_detected) {
+        out->position = (int32_t)(weighted_sum / strength_sum);
+    }
+    return true;
+}
+
+/* ========================================================================== */
+/* 生命周期：init只调用一次，start/reset对应每次运行的开始和结束             */
+/* ========================================================================== */
 
 void line_tracking_control_init(line_tracking_control_t *ctx)
 {
     if (ctx == NULL) {
         return;
     }
+
     memset(ctx, 0, sizeof(*ctx));
-    ctx->kp_high_milli = LINE_PID_KP_HIGH_MILLI;
-    ctx->kp_low_milli = LINE_PID_KP_LOW_MILLI;
-    ctx->kp_switch_threshold = LINE_PID_KP_SWITCH_THRESHOLD;
-    ctx->kp_release_threshold = LINE_PID_KP_RELEASE_THRESHOLD;
-    ctx->kp_high_active = false;
-    ctx->deadband = LINE_DEADBAND_DEFAULT;
-    ctx->position_filter_cutoff = LINE_POSITION_FILTER_CUTOFF;
-    ctx->filtered_position = 0;
-    ctx->turn_slew_up_rpm = LINE_TURN_SLEW_UP_DEFAULT;
-    ctx->turn_slew_down_rpm = LINE_TURN_SLEW_DOWN_DEFAULT;
-    ctx->base_rpm = 0;
     pid_pos_init(&ctx->steering_pid,
-                 ctx->kp_high_milli,
-                 LINE_PID_KI_MILLI,
-                 LINE_PID_KD_MILLI,
-                 -LINE_TURN_LIMIT_DEFAULT_RPM,
-                 LINE_TURN_LIMIT_DEFAULT_RPM);
+                 LINE_TRACKING_PID_KP_HIGH_MILLI,
+                 LINE_TRACKING_PID_KI_MILLI,
+                 LINE_TRACKING_PID_KD_MILLI,
+                 -LINE_TRACKING_TURN_LIMIT_INITIAL_RPM,
+                 LINE_TRACKING_TURN_LIMIT_INITIAL_RPM);
+    line_tracking_control_reset(ctx);
 }
 
 void line_tracking_control_reset(line_tracking_control_t *ctx)
@@ -63,34 +93,59 @@ void line_tracking_control_reset(line_tracking_control_t *ctx)
     if (ctx == NULL) {
         return;
     }
-    ctx->last_position = 0;
+
+    ctx->requested_base_rpm = 0;
+    ctx->current_base_rpm = 0;
     ctx->filtered_position = 0;
-    ctx->line_was_lost = false;
-    ctx->reacquire_blend_ticks = 0U;
+    ctx->last_position = 0;
     ctx->last_turn = 0;
-    ctx->kp_high_active = false;
-    ctx->search_direction = 0;
+    ctx->last_left_target_rpm = 0;
+    ctx->last_right_target_rpm = 0;
     ctx->lost_ticks = 0U;
+    ctx->corner_recovery_ticks = 0U;
+    ctx->reacquire_blend_ticks = 0U;
+    ctx->release_stable_ticks = 0U;
+    ctx->search_direction = 0;
+    ctx->corner_turn_sign = 0;
+    ctx->kp_high_active = false;
+    ctx->steering_line_was_lost = false;
+    ctx->motion_line_was_lost = false;
+    ctx->corner_direction_locked = false;
     ctx->line_ever_detected = false;
     pid_pos_reset(&ctx->steering_pid);
 }
 
-void line_tracking_control_set_base_rpm(line_tracking_control_t *ctx,
-                                        int32_t base_rpm)
+void line_tracking_control_start(line_tracking_control_t *ctx,
+                                 int32_t base_rpm)
 {
     if (ctx == NULL || base_rpm <= 0) {
         return;
     }
-    ctx->base_rpm = base_rpm;
-    /* turn_limit = base × 1.5，内轮可反转 base/2 实现急转。
-     * 若调试命令设置了固定 override，START 不覆盖它。 */
-    int32_t limit = (base_rpm * 3) / 2;
-    if (ctx->turn_limit_override_rpm > 0) {
-        limit = ctx->turn_limit_override_rpm;
-    }
+
+    line_tracking_control_reset(ctx);
+    ctx->requested_base_rpm = base_rpm;
+    ctx->current_base_rpm = base_rpm;
+
+    int32_t limit =
+        (base_rpm * LINE_TRACKING_TURN_LIMIT_NUMERATOR) /
+        LINE_TRACKING_TURN_LIMIT_DENOMINATOR;
     pid_pos_set_output_limit(&ctx->steering_pid, -limit, limit);
 }
 
+/* ========================================================================== */
+/* 转向控制：有效线PD、丢线方向锁存和重捕平滑                               */
+/* ========================================================================== */
+
+/** 按启动基础速度百分比计算丢线最小turn；+99实现正整数向上取整。 */
+static int32_t lost_search_min_turn(const line_tracking_control_t *ctx)
+{
+    int32_t min_turn =
+        (ctx->requested_base_rpm *
+         LINE_TRACKING_LOST_SEARCH_TURN_PERCENT + 99) / 100;
+    return (min_turn < 1) ? 1 : min_turn;
+}
+
+/** 将turn向请求值靠近，单周期变化不超过max_step。 */
 static int32_t approach_turn(int32_t current,
                              int32_t requested,
                              int32_t max_step)
@@ -105,177 +160,391 @@ static int32_t approach_turn(int32_t current,
     return requested;
 }
 
-static int32_t apply_turn_slew(line_tracking_control_t *ctx,
+/**
+ * @brief 应用通用turn slew：增大和回零/反向可使用不同步长。
+ * @note 对应配置为0时直接透传；当前实车参数关闭此层，只在重捕窗口
+ * 使用独立的approach_turn，避免多层滤波叠加相位滞后。
+ */
+static int32_t apply_turn_slew(const line_tracking_control_t *ctx,
                                int32_t requested)
 {
     int32_t current = ctx->last_turn;
     int32_t current_abs = (current < 0) ? -current : current;
     int32_t requested_abs = (requested < 0) ? -requested : requested;
-    bool same_direction = (current == 0 || requested == 0 ||
-                           ((current < 0) == (requested < 0)));
+    bool same_direction = current == 0 || requested == 0 ||
+                          ((current < 0) == (requested < 0));
     bool magnitude_increasing = same_direction &&
-                                 requested_abs > current_abs;
-    int32_t slew = magnitude_increasing ? ctx->turn_slew_up_rpm :
-                                          ctx->turn_slew_down_rpm;
+                                requested_abs > current_abs;
+    int32_t slew = magnitude_increasing ?
+        LINE_TRACKING_TURN_SLEW_UP_RPM :
+        LINE_TRACKING_TURN_SLEW_DOWN_RPM;
+
     if (slew <= 0) {
         return requested;
     }
-    int32_t delta = requested - current;
-    if (delta > slew) {
-        return current + slew;
-    }
-    if (delta < -slew) {
-        return current - slew;
-    }
-    return requested;
+    return approach_turn(current, requested, slew);
 }
 
-void line_tracking_control_update(line_tracking_control_t *ctx,
-                                  const gray_sensor_data_t *sensor,
-                                  line_tracking_output_t *out)
+/**
+ * @brief 处理有效黑线帧。
+ * @details 依次更新位置滤波、出弯方向解锁、PD请求和重捕turn平滑。
+ * out->position/analyze统计字段已由analyze_sensor填写。
+ */
+static void update_detected_line(line_tracking_control_t *ctx,
+                                 line_tracking_output_t *out)
 {
-    int64_t weighted_sum = 0;
-    uint32_t strength_sum = 0U;
-    uint16_t peak_strength = 0U;
-    uint8_t strong_channel_count = 0U;
-    uint8_t channel;
+    int32_t position = out->position;
+    int32_t abs_position = (position < 0) ? -position : position;
 
-    if (out == NULL) {
-        return;
+    ctx->lost_ticks = 0U;
+    ctx->last_position = position;
+    ctx->line_ever_detected = true;
+
+    /* 位置低通只作用于配置范围内的小偏差；0表示完全关闭。 */
+    if (LINE_TRACKING_POSITION_FILTER_CUTOFF > 0 &&
+        abs_position < LINE_TRACKING_POSITION_FILTER_CUTOFF) {
+        ctx->filtered_position =
+            (ctx->filtered_position *
+             LINE_TRACKING_POSITION_FILTER_OLD_WEIGHT + position) /
+            (LINE_TRACKING_POSITION_FILTER_OLD_WEIGHT + 1);
+    } else {
+        ctx->filtered_position = position;
     }
-    memset(out, 0, sizeof(*out));
+    int32_t control_position = ctx->filtered_position;
 
-    if (ctx == NULL || sensor == NULL || !sensor->adc_ok ||
-        sensor->valid_mask != 0xFFU) {
-        out->stop_required = true;
-        return;
-    }
-    out->sensor_valid = true;
-
-    /* 黑色越深strength越大，使用八路空间权重计算黑线中心位置。 */
-    for (channel = 0U; channel < GRAY_SENSOR_CHANNEL_COUNT; channel++) {
-        uint32_t strength = GRAY_SENSOR_ADC_FULL_SCALE -
-                            sensor->normalized[channel];
-        strength_sum += strength;
-        if (strength > peak_strength) {
-            peak_strength = (uint16_t)strength;
-        }
-        if (strength >= GRAY_SENSOR_LINE_STRONG_MIN) {
-            strong_channel_count++;
-        }
-        weighted_sum += (int64_t)strength * g_line_weights[channel] * 1024;
-    }
-    out->line_strength = strength_sum;
-    out->line_peak_strength = peak_strength;
-    out->strong_channel_count = strong_channel_count;
-
-    /* 使用无历史滞回的逐路强度判线：全白(0路强黑)和整片黑色/阴影
-     * (5~8路强黑)都不能当作“居中黑线”；正常线宽实测为2路强黑。 */
-    if (strong_channel_count > 0U &&
-        strong_channel_count <= GRAY_SENSOR_LINE_STRONG_CHANNEL_MAX) {
-        int32_t position = (int32_t)(weighted_sum / strength_sum);
-
-        ctx->lost_ticks = 0U;
-        ctx->last_position = position;
-        ctx->line_ever_detected = true;
-
-        int32_t abs_position = (position < 0) ? -position : position;
-        if (ctx->position_filter_cutoff > 0 &&
-            abs_position < ctx->position_filter_cutoff) {
-            ctx->filtered_position =
-                (ctx->filtered_position * 3 + position) / 4;
+    /* 连续50ms居中或越过中心才解除丢线方向锁存。 */
+    if (ctx->corner_direction_locked) {
+        bool crossed_center = position != 0 &&
+            ((position < 0) == (ctx->corner_turn_sign < 0));
+        if (abs_position <= LINE_TRACKING_DIRECTION_RELEASE_POSITION ||
+            crossed_center) {
+            if (ctx->release_stable_ticks <
+                LINE_TRACKING_DIRECTION_RELEASE_TICKS) {
+                ctx->release_stable_ticks++;
+            }
         } else {
-            ctx->filtered_position = position;
+            ctx->release_stable_ticks = 0U;
         }
-        int32_t control_position = ctx->filtered_position;
-        if (position < -128) {
+        if (ctx->release_stable_ticks >=
+            LINE_TRACKING_DIRECTION_RELEASE_TICKS) {
+            ctx->corner_direction_locked = false;
+            ctx->corner_turn_sign = 0;
+            ctx->release_stable_ticks = 0U;
+        }
+    }
+
+    /* 锁存解除后才允许更新下一次丢线的搜索方向；中心小抖动忽略。 */
+    if (!ctx->corner_direction_locked) {
+        if (position < -LINE_TRACKING_SEARCH_DIRECTION_THRESHOLD) {
             ctx->search_direction = -1;
-        } else if (position > 128) {
+        } else if (position > LINE_TRACKING_SEARCH_DIRECTION_THRESHOLD) {
             ctx->search_direction = 1;
         }
-        /* 正常循线只发布turn，不在纯算法层混入基础速度或轮速合成。 */
-        out->line_detected = true;
-        out->position = position;  /* telemetry 保留原始位置 */
-        out->steering_error = -control_position;
-
-        /* 分段 Kp：小偏差柔和回正，大偏差快速过弯；共用同一 PID
-         * 状态，避免切换两个控制器时输出/历史误差跳变。 */
-        int32_t abs_error = (out->steering_error < 0) ?
-                            -out->steering_error : out->steering_error;
-        if (ctx->kp_switch_threshold <= 0) {
-            ctx->kp_high_active = true;
-        } else if (ctx->kp_high_active) {
-            if (abs_error < ctx->kp_release_threshold) {
-                ctx->kp_high_active = false;
-            }
-        } else if (abs_error >= ctx->kp_switch_threshold) {
-            ctx->kp_high_active = true;
-        }
-        int32_t selected_kp = ctx->kp_high_active ?
-                              ctx->kp_high_milli : ctx->kp_low_milli;
-        pid_pos_set_gain(&ctx->steering_pid,
-                         selected_kp,
-                         ctx->steering_pid.ki_milli,
-                         ctx->steering_pid.kd_milli);
-        int32_t requested_turn = pid_pos_compute_error(&ctx->steering_pid,
-                                                       out->steering_error);
-        /* 死区：直线小偏差时目标 turn=0，但仍通过 slew 平滑回零，
-         * 不 reset PID，保持状态连续，避免进出死区时 turn 跳变。 */
-        if (ctx->deadband > 0 && control_position < ctx->deadband &&
-            control_position > -ctx->deadband) {
-            requested_turn = 0;
-        }
-        out->requested_turn_rpm = requested_turn;
-        /* 边缘重捕第一帧既可能同向猛增，也可能随后反向。重捕后200ms内
-         * 对所有turn变化限速；正常循线仍保持原始PD的即时响应。 */
-        if (ctx->line_was_lost) {
-            ctx->reacquire_blend_ticks = LINE_REACQUIRE_BLEND_TICKS;
-            ctx->line_was_lost = false;
-        }
-        if (ctx->reacquire_blend_ticks > 0U) {
-            int32_t blended_turn = approach_turn(
-                ctx->last_turn, requested_turn,
-                LINE_REACQUIRE_BLEND_STEP_RPM);
-            if (blended_turn != requested_turn) {
-                requested_turn = blended_turn;
-                out->reacquire_blending = true;
-            }
-            ctx->reacquire_blend_ticks--;
-        }
-        out->turn_rpm = apply_turn_slew(ctx, requested_turn);
-        ctx->last_turn = out->turn_rpm;   /* 保存供丢线时复用 */
-        return;
     }
 
+    /* 位置左负右正，差速turn采用相反误差，使车辆朝黑线方向转。 */
+    out->steering_error = -control_position;
+    int32_t abs_error = (out->steering_error < 0) ?
+                        -out->steering_error : out->steering_error;
+    if (LINE_TRACKING_PID_KP_SWITCH_THRESHOLD <= 0) {
+        ctx->kp_high_active = true;
+    } else if (ctx->kp_high_active) {
+        if (abs_error < LINE_TRACKING_PID_KP_RELEASE_THRESHOLD) {
+            ctx->kp_high_active = false;
+        }
+    } else if (abs_error >= LINE_TRACKING_PID_KP_SWITCH_THRESHOLD) {
+        ctx->kp_high_active = true;
+    }
+
+    /* SWITCH=0时上面的状态恒为high；保留分段逻辑便于后续实验。 */
+    int32_t selected_kp = ctx->kp_high_active ?
+        LINE_TRACKING_PID_KP_HIGH_MILLI :
+        LINE_TRACKING_PID_KP_LOW_MILLI;
+    pid_pos_set_gain(&ctx->steering_pid,
+                     selected_kp,
+                     LINE_TRACKING_PID_KI_MILLI,
+                     LINE_TRACKING_PID_KD_MILLI);
+    int32_t requested_turn =
+        pid_pos_compute_error(&ctx->steering_pid, out->steering_error);
+
+    if (LINE_TRACKING_DEADBAND > 0 &&
+        control_position < LINE_TRACKING_DEADBAND &&
+        control_position > -LINE_TRACKING_DEADBAND) {
+        requested_turn = 0;
+    }
+    /* 弯中短暂重捕可能把线投影到传感器另一侧。方向尚未稳定释放时，
+     * 反向PD只允许原turn逐步回零，不能立刻反打。 */
+    if (ctx->corner_direction_locked && requested_turn != 0 &&
+        ((requested_turn < 0) != (ctx->corner_turn_sign < 0))) {
+        requested_turn = 0;
+    }
+    out->requested_turn_rpm = requested_turn;
+
+    if (ctx->steering_line_was_lost) {
+        ctx->reacquire_blend_ticks =
+            LINE_TRACKING_REACQUIRE_BLEND_TICKS;
+        ctx->steering_line_was_lost = false;
+    }
+    if (ctx->reacquire_blend_ticks > 0U) {
+        int32_t blended_turn = approach_turn(
+            ctx->last_turn,
+            requested_turn,
+            LINE_TRACKING_REACQUIRE_BLEND_STEP_RPM);
+        if (blended_turn != requested_turn) {
+            requested_turn = blended_turn;
+            out->reacquire_blending = true;
+        }
+        ctx->reacquire_blend_ticks--;
+    }
+
+    out->turn_rpm = apply_turn_slew(ctx, requested_turn);
+    ctx->last_turn = out->turn_rpm;
+}
+
+/**
+ * @brief 处理丢线帧并维持本次弯道的搜索方向。
+ * @details 首次丢线锁存last_turn符号；若当时turn为0，则由最后明确的
+ * 黑线位置推导方向，仍无方向时默认向右搜索。超过搜索周期后只设置
+ * stop_required，由service决定故障类型并执行ESTOP。
+ */
+static void update_lost_line(line_tracking_control_t *ctx,
+                             line_tracking_output_t *out)
+{
     ctx->lost_ticks++;
-    ctx->line_was_lost = true;
+    ctx->steering_line_was_lost = true;
     ctx->reacquire_blend_ticks = 0U;
+    ctx->release_stable_ticks = 0U;
     out->position = ctx->last_position;
     out->steering_error = -ctx->last_position;
-    /* 丢线时复用上一周期 turn，延续进弯动作。
-     * 直角弯丢线时 last_position 的左右语义失效(黑线在前方)，
-     * 按 position 算 turn 可能反向；复用上周期 turn 方向一定正确。 */
+
+    if (!ctx->corner_direction_locked) {
+        if (ctx->last_turn > 0) {
+            ctx->corner_turn_sign = 1;
+        } else if (ctx->last_turn < 0) {
+            ctx->corner_turn_sign = -1;
+        } else {
+            /* 居中后突然丢线时last_turn可能为0：优先沿最后黑线侧搜索；
+             * 从未形成明确侧向信息时约定默认向右，保证行为确定。 */
+            if (ctx->search_direction == 0) {
+                ctx->search_direction = 1;
+            }
+            ctx->corner_turn_sign =
+                (ctx->search_direction < 0) ? 1 : -1;
+        }
+        ctx->corner_direction_locked = true;
+    }
+
     out->turn_rpm = ctx->last_turn;
     out->requested_turn_rpm = out->turn_rpm;
+    /* 丢线期间没有可信位置误差，清除PD历史，避免重捕时D项引用旧帧。 */
     pid_pos_reset(&ctx->steering_pid);
 
-    if (ctx->lost_ticks > LINE_LOST_SEARCH_TICKS ||
+    /* 第一帧就没有检测到线时禁止盲目启动；运行中丢线则允许限时搜索。 */
+    if (ctx->lost_ticks > LINE_TRACKING_LOST_SEARCH_TICKS ||
         !ctx->line_ever_detected) {
         out->stop_required = true;
         return;
     }
 
-    /* last_position 为 0 时没有明确方向，默认右侧搜索。 */
-    if (ctx->search_direction == 0) {
-        ctx->search_direction = 1;
-    }
-    /* 丢线前 turn 可能很小，至少提升到搜索转向量，避免近似直行冲线。 */
+    int32_t min_search_turn = lost_search_min_turn(ctx);
     int32_t abs_turn = (out->turn_rpm < 0) ?
                        -out->turn_rpm : out->turn_rpm;
-    if (abs_turn < LINE_LOST_SEARCH_TURN_RPM) {
-        out->turn_rpm = (ctx->search_direction < 0) ?
-                        LINE_LOST_SEARCH_TURN_RPM : -LINE_LOST_SEARCH_TURN_RPM;
+    bool direction_changed = out->turn_rpm != 0 &&
+        ((out->turn_rpm < 0) != (ctx->corner_turn_sign < 0));
+    if (abs_turn < min_search_turn || direction_changed) {
+        out->turn_rpm = ctx->corner_turn_sign * min_search_turn;
         out->requested_turn_rpm = out->turn_rpm;
         ctx->last_turn = out->turn_rpm;
     }
+}
+
+/* ========================================================================== */
+/* 纵向速度策略：弯速规划、base±turn合成和最终轮速整形                      */
+/* ========================================================================== */
+
+/** 按比例和绝对上限计算深弯基础速度，并保证至少为1RPM。 */
+static int32_t corner_base_target(int32_t requested_base)
+{
+    int32_t corner_base =
+        (requested_base * LINE_TRACKING_CORNER_SPEED_PERCENT) / 100;
+    if (corner_base > LINE_TRACKING_CORNER_SPEED_MAX_RPM) {
+        corner_base = LINE_TRACKING_CORNER_SPEED_MAX_RPM;
+    }
+    return (corner_base < 1) ? 1 : corner_base;
+}
+
+/**
+ * @brief 根据横向位置规划本周期目标基础速度。
+ * @return 直线区返回requested_base，深弯/丢线返回corner_base，中间区域
+ * 按|position|线性插值；本函数只规划目标，不限制变化率。
+ */
+static int32_t tracking_base_target(int32_t requested_base,
+                                    bool line_detected,
+                                    int32_t position)
+{
+    int32_t corner_base = corner_base_target(requested_base);
+    if (!line_detected) {
+        return corner_base;
+    }
+
+    int32_t abs_position = (position < 0) ? -position : position;
+    if (abs_position <= LINE_TRACKING_SPEED_FULL_POSITION) {
+        return requested_base;
+    }
+    if (abs_position >= LINE_TRACKING_SPEED_CORNER_POSITION) {
+        return corner_base;
+    }
+
+    int32_t span = LINE_TRACKING_SPEED_CORNER_POSITION -
+                   LINE_TRACKING_SPEED_FULL_POSITION;
+    int32_t reduction = (requested_base - corner_base) *
+        (abs_position - LINE_TRACKING_SPEED_FULL_POSITION) / span;
+    return requested_base - reduction;
+}
+
+/**
+ * @brief 以不对称斜坡让当前基础速度靠近目标。
+ * @details 出弯加速使用固定小步长；进弯减速按START速度同比放大，确保
+ * 例如150RPM不会仍按50RPM的减速能力处理。减速快、加速慢可降低冲线风险。
+ */
+static int32_t approach_base(int32_t current,
+                             int32_t target,
+                             int32_t requested_base)
+{
+    if (current < target) {
+        int32_t next = current +
+                       LINE_TRACKING_BASE_ACCEL_RPM_PER_TICK;
+        return (next > target) ? target : next;
+    }
+    if (current > target) {
+        int32_t decel_step =
+            (requested_base *
+             LINE_TRACKING_BASE_DECEL_RPM_AT_REFERENCE +
+             LINE_TRACKING_BASE_DECEL_REFERENCE_RPM - 1) /
+            LINE_TRACKING_BASE_DECEL_REFERENCE_RPM;
+        if (decel_step < LINE_TRACKING_BASE_DECEL_RPM_AT_REFERENCE) {
+            decel_step = LINE_TRACKING_BASE_DECEL_RPM_AT_REFERENCE;
+        }
+        int32_t next = current - decel_step;
+        return (next < target) ? target : next;
+    }
+    return current;
+}
+
+/**
+ * @brief 限制单轮目标绝对值增大的速度，不限制减速和制动。
+ * @details 目标需要换向时先立即回到0，下周期再从0向反方向加速；这样
+ * 避免直接跨零反打，同时不拖慢转弯内轮减速。
+ */
+static int32_t limit_wheel_accel(int32_t current, int32_t target)
+{
+    if (current != 0 && target != 0 &&
+        ((current < 0) != (target < 0))) {
+        return 0;
+    }
+
+    int32_t current_abs = (current < 0) ? -current : current;
+    int32_t target_abs = (target < 0) ? -target : target;
+    if (target_abs <= current_abs) {
+        return target;
+    }
+
+    int32_t next_abs = current_abs +
+                       LINE_TRACKING_WHEEL_ACCEL_RPM_PER_TICK;
+    if (next_abs > target_abs) {
+        next_abs = target_abs;
+    }
+    return (target < 0) ? -next_abs : next_abs;
+}
+
+/**
+ * @brief 将横向turn转换成最终双轮目标。
+ * @details 顺序不能交换：先维护弯速保持状态，再平滑base，然后计算
+ * left=base-turn/right=base+turn，最后分别执行只限加速整形。
+ */
+static void update_motion(line_tracking_control_t *ctx,
+                          line_tracking_output_t *out)
+{
+    int32_t abs_position = (out->position < 0) ?
+                           -out->position : out->position;
+
+    /* 丢线期间保持计时器满值而不递减；重新捕线或仍处于深弯时重新
+     * 装载保持时间，防止传感器刚碰到线便立刻恢复测试直线速度。 */
+    if (!out->line_detected) {
+        ctx->motion_line_was_lost = true;
+        ctx->corner_recovery_ticks =
+            LINE_TRACKING_CORNER_RECOVERY_TICKS;
+    } else if (ctx->motion_line_was_lost ||
+               abs_position >= LINE_TRACKING_SPEED_CORNER_POSITION) {
+        ctx->motion_line_was_lost = false;
+        ctx->corner_recovery_ticks =
+            LINE_TRACKING_CORNER_RECOVERY_TICKS;
+    }
+
+    int32_t target_base = tracking_base_target(
+        ctx->requested_base_rpm,
+        out->line_detected,
+        out->position);
+    /* 只有持续看见有效线才消耗保持时间；再次丢线会在上面重新装满。 */
+    if (ctx->corner_recovery_ticks > 0U) {
+        target_base = corner_base_target(ctx->requested_base_rpm);
+        if (out->line_detected) {
+            ctx->corner_recovery_ticks--;
+        }
+    }
+    ctx->current_base_rpm = approach_base(
+        ctx->current_base_rpm,
+        target_base,
+        ctx->requested_base_rpm);
+    out->base_rpm = ctx->current_base_rpm;
+
+    int32_t raw_left = util_clamp_i64_to_i32(
+        (int64_t)out->base_rpm - out->turn_rpm);
+    int32_t raw_right = util_clamp_i64_to_i32(
+        (int64_t)out->base_rpm + out->turn_rpm);
+    ctx->last_left_target_rpm = limit_wheel_accel(
+        ctx->last_left_target_rpm, raw_left);
+    ctx->last_right_target_rpm = limit_wheel_accel(
+        ctx->last_right_target_rpm, raw_right);
+    out->left_target_rpm = ctx->last_left_target_rpm;
+    out->right_target_rpm = ctx->last_right_target_rpm;
+}
+
+/* ========================================================================== */
+/* 对外入口：运行态update推进状态，preview严格保持无状态                    */
+/* ========================================================================== */
+
+void line_tracking_control_update(line_tracking_control_t *ctx,
+                                  const gray_sensor_data_t *sensor,
+                                  line_tracking_output_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+
+    if (ctx == NULL || !analyze_sensor(sensor, out)) {
+        out->stop_required = true;
+        return;
+    }
+
+    /* 转向阶段可能产生stop_required；只有安全时才继续生成轮速目标。 */
+    if (out->line_detected) {
+        update_detected_line(ctx, out);
+    } else {
+        update_lost_line(ctx, out);
+    }
+    if (!out->stop_required) {
+        update_motion(ctx, out);
+    }
+}
+
+void line_tracking_control_preview(const gray_sensor_data_t *sensor,
+                                   line_tracking_output_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    (void)analyze_sensor(sensor, out);
 }
