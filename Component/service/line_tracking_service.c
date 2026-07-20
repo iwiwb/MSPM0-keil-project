@@ -231,11 +231,11 @@ void line_tracking_service_step_10ms(void)
                               false, false);
             } else {
                 /*
-                 * 正常循线使用START给定的基础速度；短时丢线保持旧版行为，
-                 * 将base临时置0，使胶水层输出(-turn,+turn)原地搜索。
+                 * base_rpm 始终保持 START 给定值，即使短时丢线也不置 0。
+                 * 旧版丢线时 base=0 原地搜索会导致直角弯出弯顿挫（车停顿
+                 * 再加速）。保持 base 前进 + turn 搜索，出弯更丝滑。
                  */
-                g_state.base_rpm = line.line_detected ?
-                                   g_requested_base_rpm : 0;
+                g_state.base_rpm = g_requested_base_rpm;
                 g_state.output_valid = true;
             }
         }
