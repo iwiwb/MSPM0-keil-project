@@ -369,8 +369,13 @@ static void oled_task(void *pvParameters)
             OLED_vsprint(0, 0, 16, "wait service");
         } else {
             bool wheel_ok = app_tasks_get_wheel_speed(&wheel);
-            OLED_vsprint(0, 0, 16, "D:%ld R:%ld",
-                         (long)status.target_counts,
+            /* 当前选中挡位直接读按键数组，不经循迹状态快照 */
+            taskENTER_CRITICAL();
+            int32_t selected =
+                g_tracking_distance_presets[g_distance_preset_index];
+            taskEXIT_CRITICAL();
+            OLED_vsprint(0, 0, 16, "S:%ld R:%ld",
+                         (long)selected,
                          (long)status.remaining_counts);
             OLED_vsprint(0, 16, 16, "E:%ld T:%ld",
                          (long)status.line_position,
