@@ -62,137 +62,56 @@ static const int32_t g_tracking_distance_presets[] = {5000, 10000, 15000, 20000}
 #define TRACKING_PRESET_COUNT \
     (sizeof(g_tracking_distance_presets) / sizeof(g_tracking_distance_presets[0]))
 
-/** 同一时刻只允许一个上层控制器拥有双轮速度目标。 */
-typedef enum {
-    MOTION_MODE_IDLE = 0,        /**< 空闲：可接受任意启动命令 */
-    MOTION_MODE_MANUAL,          /**< 手动直行/差速 */
-    MOTION_MODE_LINE_TRACKING    /**< 定距循迹 */
-} motion_mode_t;
-
 /* ISR 通过任务句柄建立 TIMG12 → 外环 → 速度内环 的通知链。 */
 static TaskHandle_t g_tracking_task_handle = NULL;  /* TRACK：TIMG12 通知 */
 static TaskHandle_t g_speed_loop_task_handle = NULL;/* SPD_LOOP：由 TRACK 通知 */
 
-/* 下列变量会被多个任务读取，访问时必须使用临界区保护。 */
-static volatile motion_mode_t g_motion_mode = MOTION_MODE_IDLE;
+/* g_distance_preset_index 会被按键任务写、状态 getter 读，用临界区保护。 */
 static volatile uint8_t g_distance_preset_index = 0U;
 static volatile uint32_t g_control_overruns = 0U;
 
 /* ═══════════════════════════════════════════════════════════════════════════
- *  运动模式仲裁（内部接口）
- *
- *  手动与循迹互斥占用速度目标，防止两者同时写 speed_service。
- * ═══════════════════════════════════════════════════════════════════════════ */
-
-/** 原子读取当前运动模式。 */
-static motion_mode_t motion_mode_get(void)
-{
-    motion_mode_t mode;
-    taskENTER_CRITICAL();
-    mode = g_motion_mode;
-    taskEXIT_CRITICAL();
-    return mode;
-}
-
-/** 原子写入运动模式，仅用于完成或故障后的状态切换。 */
-static void motion_mode_set(motion_mode_t mode)
-{
-    taskENTER_CRITICAL();
-    g_motion_mode = mode;
-    taskEXIT_CRITICAL();
-}
-
-/**
- * 仅当车辆处于 IDLE 时占用运动控制权，防止手动和循迹同时写目标。
- */
-static bool motion_try_claim(motion_mode_t mode)
-{
-    bool claimed = false;
-    taskENTER_CRITICAL();
-    if (g_motion_mode == MOTION_MODE_IDLE) {
-        g_motion_mode = mode;
-        claimed = true;
-    }
-    taskEXIT_CRITICAL();
-    return claimed;
-}
-
-/* ═══════════════════════════════════════════════════════════════════════════
- *  对外控制 API：转发到 service 层，经模式仲裁互斥写速度目标。
+ *  对外控制 API：转发到 service 层。
  * ═══════════════════════════════════════════════════════════════════════════ */
 
 /**
  * @brief  设置手动双轮目标速度。
  * @param  left_rpm  左轮目标 RPM（正=前进，负=后退，0=停止）
  * @param  right_rpm 右轮目标 RPM
- * @return true=目标已接受；false=当前被循迹模式占用或队列写入失败。
- * @note   目标均为 0 时切回 IDLE；目标非零时自动解除紧急制动锁存。
+ * @return true=目标已写入速度服务
+ * @note   目标非零时自动解除紧急制动锁存。
  */
 bool app_tasks_set_wheel_speed_target(int32_t left_rpm, int32_t right_rpm)
 {
-    bool accepted = false;
-    motion_mode_t next_mode = (left_rpm == 0 && right_rpm == 0) ?
-                              MOTION_MODE_IDLE : MOTION_MODE_MANUAL;
-
-    taskENTER_CRITICAL();
-    if (g_motion_mode == MOTION_MODE_IDLE ||
-        g_motion_mode == MOTION_MODE_MANUAL) {
-        g_motion_mode = next_mode;
-        accepted = true;
-    }
-    taskEXIT_CRITICAL();
-    if (!accepted) {
-        return false;
-    }
-
-    if (next_mode == MOTION_MODE_MANUAL) {
+    if (left_rpm != 0 || right_rpm != 0) {
         speed_service_clear_emergency_stop();
     }
-    if (!speed_service_set_target(left_rpm, right_rpm)) {
-        motion_mode_set(MOTION_MODE_IDLE);
-        return false;
-    }
-    return true;
+    return speed_service_set_target(left_rpm, right_rpm);
 }
 
 /**
- * @brief  启动"定距 + 灰度循线"模式。
+ * @brief  启动"定距 + 灰度循线"。
  * @param  target_counts 本次运行的编码器目标计数，必须大于 0
  * @param  base_rpm      左右轮公共基础速度；循迹外环只输出差速修正
- * @return true=已占用循迹模式并投递 START 命令
- * @note   对外只暴露"距离 + 基础速度"。制动余量属 service 内部策略，
- *         不作为上层参数泄漏。新的显式 START 允许解除上一次故障的 ESTOP。
+ * @return true=START 命令已投递
+ * @note   对外只暴露"距离 + 基础速度"。制动余量属 service 内部策略。
+ *         新的显式 START 允许解除上一次故障的 ESTOP。
  */
 bool app_tasks_start_line_tracking(int32_t target_counts, int32_t base_rpm)
 {
-    bool started = false;
-
-    /*
-     * 暂停任务调度，把"占用模式→投递 START→清 ESTOP"作为不可被
-     * tracking_task 插入的事务；硬件中断仍可响应，且队列操作不阻塞。
-     */
-    vTaskSuspendAll();
-    if (motion_try_claim(MOTION_MODE_LINE_TRACKING)) {
-        if (line_tracking_service_start(target_counts, base_rpm)) {
-            speed_service_clear_emergency_stop();
-            started = true;
-        } else {
-            motion_mode_set(MOTION_MODE_IDLE);
-        }
+    if (line_tracking_service_start(target_counts, base_rpm)) {
+        speed_service_clear_emergency_stop();
+        return true;
     }
-    (void)xTaskResumeAll();
-    return started;
+    return false;
 }
 
 /**
  * @brief  请求中止当前循迹；service 在下一个 10ms 周期消费 ABORT 命令。
- * @return true=已投递 ABORT；false=当前不在循迹模式。
+ * @return true=已投递 ABORT
  */
 bool app_tasks_abort_line_tracking(void)
 {
-    if (motion_mode_get() != MOTION_MODE_LINE_TRACKING) {
-        return false;
-    }
     return line_tracking_service_abort();
 }
 
@@ -268,9 +187,8 @@ static void led_task(void *pvParameters)
 /**
  * @brief  按键任务（优先级 2）：10ms 轮询 PB21 启动/停止与 PA18 距离选择。
  *
- * PB21 只调用 app_tasks 公开 API，不越过模式仲裁直接启动 service；
- * PA18 只允许在 IDLE 时切换距离档位。mode 仲裁用临界区保护，故按键
- * 任务独立于 tracking_task 运行是安全的（tracking_task 下一周期读到新 mode）。
+ * 复位后 PA18 循环切换距离档位；PB21 启动所选距离循迹，行驶中再次
+ * 按下则中止。按键逻辑仅用于台架测试，后续可整体删除。
  */
 static void key_task(void *pvParameters)
 {
@@ -283,27 +201,22 @@ static void key_task(void *pvParameters)
         bool distance_key_now = key_read_distance_select();
         bool user_pressed = user_key_now && !user_key_was;
         bool distance_pressed = distance_key_now && !distance_key_was;
-        motion_mode_t mode = motion_mode_get();
-
         user_key_was = user_key_now;
         distance_key_was = distance_key_now;
 
-        /* PA18：IDLE 时循环选择距离档位，一行取模即可。 */
-        if (distance_pressed && mode == MOTION_MODE_IDLE) {
+        /* PA18：循环选择距离档位。 */
+        if (distance_pressed) {
             g_distance_preset_index =
                 (uint8_t)((g_distance_preset_index + 1U) % TRACKING_PRESET_COUNT);
         }
 
+        /* PB21：未循迹时启动，循迹中时中止。 */
         if (user_pressed) {
-            if (mode == MOTION_MODE_LINE_TRACKING) {
+            if (line_tracking_service_is_active_snapshot()) {
                 (void)app_tasks_abort_line_tracking();
-            } else if (mode == MOTION_MODE_MANUAL) {
-                (void)speed_service_set_target(0, 0);
-                motion_mode_set(MOTION_MODE_IDLE);
             } else {
                 int32_t target =
                     g_tracking_distance_presets[g_distance_preset_index];
-                /* PB21 只调用公开 API，不直接操作循线 service 或速度目标。 */
                 (void)app_tasks_start_line_tracking(target,
                                                     TRACKING_DEFAULT_BASE_RPM);
             }
@@ -341,11 +254,10 @@ static void tracking_task(void *pvParameters)
         if (notify_count > 1U) {
             g_control_overruns += notify_count - 1U;
             speed_service_emergency_stop();
-            if (motion_mode_get() == MOTION_MODE_LINE_TRACKING) {
+            if (line_tracking_service_is_active_snapshot()) {
                 (void)line_tracking_service_abort();
-                line_tracking_service_step_10ms();
             }
-            motion_mode_set(MOTION_MODE_IDLE);
+            line_tracking_service_step_10ms();
             if (g_speed_loop_task_handle != NULL) {
                 xTaskNotifyGive(g_speed_loop_task_handle);
             }
@@ -353,35 +265,28 @@ static void tracking_task(void *pvParameters)
         }
 
         /* 速度任务独立触发 ESTOP 后，上层同步撤销循迹运行状态。 */
-        if (speed_service_is_emergency_stopped()) {
-            if (motion_mode_get() == MOTION_MODE_LINE_TRACKING) {
-                (void)line_tracking_service_abort();
-            }
-            motion_mode_set(MOTION_MODE_IDLE);
+        if (speed_service_is_emergency_stopped() &&
+            line_tracking_service_is_active_snapshot()) {
+            (void)line_tracking_service_abort();
         }
-
-        motion_mode_t mode = motion_mode_get();
 
         /* 停止状态也扫描并发布灰度预览，但不会覆盖其他模式速度目标。 */
         line_tracking_service_step_10ms();
 
-        if (mode == MOTION_MODE_LINE_TRACKING) {
+        if (line_tracking_service_is_active_snapshot()) {
             line_tracking_service_state_t tracking;
             if (!line_tracking_service_get_state(&tracking)) {
                 /* 状态队列异常时不能沿用上一周期轮速。 */
                 speed_service_emergency_stop();
                 (void)line_tracking_service_abort();
-                motion_mode_set(MOTION_MODE_IDLE);
             } else if (!tracking.active) {
                 /* 正常到达、用户中止或 service 故障都统一在胶水层归零。 */
                 (void)speed_service_set_target(0, 0);
-                motion_mode_set(MOTION_MODE_IDLE);
             } else if (!tracking.output_valid ||
                        tracking.fault != LINE_TRACK_FAULT_NONE) {
                 /* 活动状态却没有有效 base/turn，按控制链故障锁存制动。 */
                 speed_service_emergency_stop();
                 (void)line_tracking_service_abort();
-                motion_mode_set(MOTION_MODE_IDLE);
             } else {
                 /* 合成 left=base-turn、right=base+turn 后下发速度内环。 */
                 int32_t left_rpm = util_clamp_i64_to_i32(

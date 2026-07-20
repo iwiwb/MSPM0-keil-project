@@ -69,12 +69,11 @@ typedef struct {
 } app_line_tracking_status_t;
 
 /**
- * @brief  设置左右轮目标速度（手动模式）。
+ * @brief  设置左右轮目标速度（手动直行/差速）。
  * @param  left_rpm  左轮目标 RPM（正=前进，负=后退，0=停止）
  * @param  right_rpm 右轮目标 RPM
- * @return true=目标已接受并写入速度服务
- * @note   仅在 IDLE 或手动模式可用；循迹运行中调用会被仲裁拒绝。
- *         目标非零时自动解除紧急制动锁存。
+ * @return true=目标已写入速度服务
+ * @note   目标非零时自动解除紧急制动锁存。
  */
 bool app_tasks_set_wheel_speed_target(int32_t left_rpm, int32_t right_rpm);
 
