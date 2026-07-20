@@ -158,6 +158,7 @@ bool app_tasks_get_line_tracking_status(app_line_tracking_status_t *out)
     out->travelled_counts = state.travelled_counts;
     out->remaining_counts = state.remaining_counts;
     out->line_position = state.line_position;
+    out->steering_error = state.steering_error;
     out->base_rpm = state.base_rpm;
     out->turn_rpm = state.turn_rpm;
     out->active = state.active;
@@ -420,7 +421,7 @@ static void debug_task(void *pvParameters)
         if (app_tasks_get_line_tracking_status(&status) &&
             app_tasks_get_wheel_speed(&wheel)) {
             snprintf(buffer, sizeof(buffer),
-                     "TEL seq=%lu t=%lu estop=%u runaway=%u en=%u valid=%u line=%u pos=%ld base=%ld turn=%ld l=%ld r=%ld travel=%ld remain=%ld fault=%u ov=%lu\r\n",
+                     "TEL seq=%lu t=%lu estop=%u runaway=%u en=%u valid=%u line=%u pos=%ld err=%ld base=%ld turn=%ld l=%ld r=%ld travel=%ld remain=%ld fault=%u ov=%lu\r\n",
                      (unsigned long)sequence++,
                      (unsigned long)xTaskGetTickCount(),
                      speed_service_is_emergency_stopped() ? 1U : 0U,
@@ -429,6 +430,7 @@ static void debug_task(void *pvParameters)
                      status.output_valid ? 1U : 0U,
                      status.line_detected ? 1U : 0U,
                      (long)status.line_position,
+                     (long)status.steering_error,
                      (long)status.base_rpm,
                      (long)status.turn_rpm,
                      (long)wheel.left_target_rpm,

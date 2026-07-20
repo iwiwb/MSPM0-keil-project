@@ -56,7 +56,8 @@ typedef struct {
     int32_t target_counts;            /**< 本次目标编码器计数 */
     int32_t travelled_counts;         /**< 已行驶编码器计数 */
     int32_t remaining_counts;         /**< 剩余编码器计数 */
-    int32_t line_position;            /**< 黑线加权位置（左负右正，约 ±7×1024） */
+    int32_t line_position;            /**< 原始黑线加权位置（左负右正） */
+    int32_t steering_error;           /**< 滤波后实际送入循迹 PID 的误差 */
     int32_t base_rpm;                 /**< 两轮公共基础速度 (RPM) */
     int32_t turn_rpm;                 /**< 循迹外环差速修正量 (RPM) */
     bool active;                      /**< true=循迹运行中 */
