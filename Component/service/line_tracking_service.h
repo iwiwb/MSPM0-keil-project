@@ -1,6 +1,6 @@
 /**
  * @file line_tracking_service.h
- * @brief 循线外环service：发布基础速度、差速修正和安全状态。
+ * @brief 循迹service：负责RTOS/硬件编排并发布控制与安全状态。
  */
 #ifndef LINE_TRACKING_SERVICE_H
 #define LINE_TRACKING_SERVICE_H
@@ -18,21 +18,21 @@ typedef enum {
     LINE_TRACK_FAULT_PROGRESS
 } line_tracking_fault_t;
 
-/** 供 app_tasks 胶水层和 UI 只读的循线状态快照。 */
+/** 供app_tasks和UI只读的循迹状态快照。 */
 typedef struct {
     int32_t target_counts;    /**< 本次目标编码器计数 */
     int32_t travelled_counts;  /**< 已行驶编码器计数 */
     int32_t remaining_counts;  /**< 剩余编码器计数 */
     int32_t line_position;     /**< 黑线加权位置（左负右正，约 ±7×1024） */
     int32_t steering_error;    /**< PID 误差，等于 -line_position */
-    int32_t base_rpm;          /**< 启动命令给定的基础速度 */
+    int32_t base_rpm;          /**< control弯道调速后的当前基础速度 */
     int32_t turn_rpm;          /**< 平滑后的循迹外环差速修正 */
     int32_t requested_turn_rpm; /**< PID原始请求差速 */
     uint32_t line_strength;      /**< 八路黑色强度总和 */
     uint16_t line_peak_strength; /**< 单路最大黑色强度，无滞回 */
     uint8_t strong_channel_count; /**< 明确黑色通道数，无滞回 */
     uint8_t digital_mask;        /**< 八路二值掩码：1=白底，0=黑线 */
-    bool output_valid;         /**< true=本周期 base/turn 可供胶水层合成 */
+    bool output_valid;         /**< true=本周期控制输出已成功下发 */
     bool active;               /**< true=循迹运行中 */
     bool reached;              /**< true=已到达目标距离并制动 */
     bool aborted;              /**< true=用户主动中止 */
@@ -53,8 +53,8 @@ bool line_tracking_service_init(void);
 /**
  * @brief  启动定距循迹：仅接收目标编码器计数和基础轮速。
  * @param  target_counts 目标编码器计数，必须大于 0
- * @param  base_rpm      两轮公共基础速度，1~150 RPM
- * @return true=START 命令已入队
+ * @param  base_rpm      两轮公共基础速度，范围见line_tracking_config.h
+ * @return true=IDLE且START命令已入队；运行中重复START返回false
  */
 bool line_tracking_service_start(int32_t target_counts,
                                  int32_t base_rpm);
@@ -66,8 +66,8 @@ bool line_tracking_service_start(int32_t target_counts,
 bool line_tracking_service_abort(void);
 
 /**
- * @brief  10ms 外环入口：采集灰度并发布 base/turn，调用者负责合成轮速。
- * @note   停止状态也调用，以发布灰度预览供 UI 显示。
+ * @brief  10ms入口：采集灰度、调用control并向速度服务下发左右目标。
+ * @note   停止状态也调用，以发布灰度预览供UI显示。
  */
 void line_tracking_service_step_10ms(void);
 
@@ -83,15 +83,5 @@ bool line_tracking_service_get_state(line_tracking_service_state_t *out);
  * @return true=循迹运行中
  */
 bool line_tracking_service_is_active_snapshot(void);
-
-/**
- * @brief  对最终下发的左右轮目标做“只限加速”整形。
- * @param  current  本轮已应用的轮速目标（保留跨周期状态）
- * @param  target   本周期循迹合成的目标轮速
- * @return 整形后应下发的轮速；减速/反转回零/制动立即生效。
- * @note   加速每10ms最多2 RPM，转弯内轮减速和停车不受限制。
- */
-int32_t line_tracking_service_limit_wheel_accel(int32_t current,
-                                                int32_t target);
 
 #endif /* LINE_TRACKING_SERVICE_H */

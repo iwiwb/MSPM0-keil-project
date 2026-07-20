@@ -67,7 +67,7 @@ typedef struct {
     uint8_t digital_mask;             /**< 八路二值掩码：1=白，0=黑 */
     bool active;                      /**< true=循迹运行中 */
     bool reached;                     /**< true=已到达目标距离并制动 */
-    bool output_valid;                /**< true=本周期 base/turn 可供胶水层合成 */
+    bool output_valid;                /**< true=本周期控制目标已成功下发 */
     bool line_detected;               /**< true=本周期检测到黑线 */
     bool reacquire_blending;          /**< true=重捕后的差速正在平滑 */
     line_tracking_fault_t fault;      /**< 当前故障码 */
@@ -78,8 +78,8 @@ typedef struct {
  * @brief  设置左右轮目标速度（手动直行/差速）。
  * @param  left_rpm  左轮目标 RPM（正=前进，负=后退，0=停止）
  * @param  right_rpm 右轮目标 RPM
- * @return true=目标已写入速度服务
- * @note   目标非零时自动解除紧急制动锁存。
+ * @return true=目标已接受
+ * @note   循迹期间拒绝手动非零目标；手动(0,0)会立即停车并中止循迹。
  */
 bool app_tasks_set_wheel_speed_target(int32_t left_rpm, int32_t right_rpm);
 
@@ -95,8 +95,8 @@ bool app_tasks_get_wheel_speed(app_wheel_speed_t *out);
  * @param  target_counts 本次行驶的编码器目标计数，必须大于 0
  * @param  base_rpm      两轮公共基础速度，循迹外环只在此基础上叠加差速
  * @return true=已占用循迹模式并投递 START 命令
- * @note   仅在 IDLE 时可启动；新的显式 START 命令允许解除上一次故障
- *         留下的紧急制动锁存。制动余量属 service 内部策略，不在此暴露。
+ * @note   仅在IDLE时可启动；新的显式START允许解除上一次故障留下的
+ *         紧急制动锁存。速度范围和制动余量见line_tracking_config.h。
  */
 bool app_tasks_start_line_tracking(int32_t target_counts, int32_t base_rpm);
 
