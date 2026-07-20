@@ -16,7 +16,7 @@
 #define LINE_PID_KD_MILLI             8
 #define LINE_TURN_LIMIT_RPM           25
 #define LINE_STRENGTH_MIN             800U
-#define LINE_LOST_SEARCH_TICKS        30U
+#define LINE_LOST_SEARCH_TICKS        500U
 #define LINE_LOST_SEARCH_TURN_RPM     12
 
 static const int8_t g_line_weights[GRAY_SENSOR_CHANNEL_COUNT] = {
