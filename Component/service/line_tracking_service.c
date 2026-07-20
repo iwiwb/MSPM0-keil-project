@@ -50,10 +50,10 @@ static uint32_t g_run_ticks = 0U;
 /* 10ms节拍下：1秒无编码器进度、60秒最长运行时间。 */
 #define LINE_NO_PROGRESS_LIMIT_TICKS     100U
 #define LINE_MAX_RUN_TICKS               6000U
-/* 偏差 1000~3500 时，基础速度从满速线性降到一半。 */
-#define LINE_SPEED_FULL_POSITION         1000
-#define LINE_SPEED_HALF_POSITION         3500
-#define LINE_BASE_SLEW_RPM_PER_TICK      2
+/* 偏差 800~2500 时，基础速度从满速线性降到一半。 */
+#define LINE_SPEED_FULL_POSITION          800
+#define LINE_SPEED_HALF_POSITION         2500
+#define LINE_BASE_SLEW_RPM_PER_TICK        3
 
 static int32_t average_count(const speed_service_state_t *speed)
 {
