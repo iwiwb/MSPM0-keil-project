@@ -13,15 +13,15 @@
 #define GRAY_SENSOR_REVERSE_ORDER              0
 
 /* 完成实车白/黑各200帧标定并替换下方数组后，必须手动改为 1。 */
-#define GRAY_SENSOR_CALIBRATION_READY          0
+#define GRAY_SENSOR_CALIBRATION_READY          1
 
 /*
  * 临时值仅用于编译和台架通路验证。完成 gray-sensor-calibration 分支
  * 的白/黑各 200 帧标定后，必须用串口输出结果替换这里的数组。
  */
 #define GRAY_SENSOR_WHITE_VALUES \
-    {1800U, 1800U, 1800U, 1800U, 1800U, 1800U, 1800U, 1800U}
+    {3037U,2298U,2929U,2935U,2677U,2261U,2059U,2049U}
 #define GRAY_SENSOR_BLACK_VALUES \
-    { 300U,  300U,  300U,  300U,  300U,  300U,  300U,  300U}
+    {70U,72U,74U,74U,74U,75U,75U,75U}
 
 #endif /* GRAY_SENSOR_CONFIG_H */
