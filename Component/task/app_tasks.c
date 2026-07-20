@@ -37,6 +37,8 @@ typedef struct {
     uint16_t black_avg[GRAY_SENSOR_CHANNEL_COUNT];
     uint16_t black_min[GRAY_SENSOR_CHANNEL_COUNT];
     uint16_t black_max[GRAY_SENSOR_CHANNEL_COUNT];
+    uint16_t white_strength_max[GRAY_SENSOR_CHANNEL_COUNT];
+    uint16_t black_strength_min[GRAY_SENSOR_CHANNEL_COUNT];
 } calibration_snapshot_t;
 
 typedef struct {
@@ -91,15 +93,54 @@ static void accumulator_finish(const calibration_accumulator_t *acc,
     }
 }
 
-static uint8_t validate_calibration(const calibration_snapshot_t *snapshot)
+static uint16_t calibration_strength(uint16_t raw,
+                                     uint16_t white,
+                                     uint16_t black)
+{
+    if (white <= black) {
+        return 0U;
+    }
+    if (raw <= black) {
+        return GRAY_SENSOR_ADC_FULL_SCALE;
+    }
+    if (raw >= white) {
+        return 0U;
+    }
+
+    uint32_t normalized = ((uint32_t)(raw - black) *
+                           GRAY_SENSOR_ADC_FULL_SCALE) /
+                          ((uint32_t)white - black);
+    return (uint16_t)(GRAY_SENSOR_ADC_FULL_SCALE - normalized);
+}
+
+static uint8_t validate_calibration(calibration_snapshot_t *snapshot)
 {
     uint8_t channel;
     uint8_t mask = 0U;
     for (channel = 0U; channel < GRAY_SENSOR_CHANNEL_COUNT; channel++) {
         uint16_t white = snapshot->white_avg[channel];
         uint16_t black = snapshot->black_avg[channel];
-        if (white > black &&
-            (uint16_t)(white - black) >= GRAY_SENSOR_MIN_CALIBRATION_SPAN) {
+        bool span_ok = white > black &&
+            (uint16_t)(white - black) >= GRAY_SENSOR_MIN_CALIBRATION_SPAN;
+
+        if (!span_ok) {
+            snapshot->white_strength_max[channel] =
+                GRAY_SENSOR_ADC_FULL_SCALE;
+            snapshot->black_strength_min[channel] = 0U;
+            continue;
+        }
+
+        /* WHITE_MIN 是最暗白底，强度最大；BLACK_MAX 是最亮黑底，
+         * 强度最小。二者都越过同一阈值，才保证新循迹判线有余量。 */
+        snapshot->white_strength_max[channel] = calibration_strength(
+            snapshot->white_min[channel], white, black);
+        snapshot->black_strength_min[channel] = calibration_strength(
+            snapshot->black_max[channel], white, black);
+
+        if (snapshot->white_strength_max[channel] <
+                GRAY_SENSOR_LINE_STRONG_MIN &&
+            snapshot->black_strength_min[channel] >=
+                GRAY_SENSOR_LINE_STRONG_MIN) {
             mask |= (uint8_t)(1U << channel);
         }
     }
@@ -281,9 +322,9 @@ static void oled_task(void *pvParameters)
                 OLED_vsprint(0, 12, 12, "ADC:%s MASK:%02X",
                              snapshot.adc_ok ? "OK" : "FAIL",
                              snapshot.valid_mask);
-                OLED_vsprint(0, 24, 12, "Check OUT/line");
-                OLED_vsprint(0, 36, 12, "W must > B");
-                OLED_vsprint(0, 48, 12, "span >= %u", GRAY_SENSOR_MIN_CALIBRATION_SPAN);
+                OLED_vsprint(0, 24, 12, "Check span/level");
+                OLED_vsprint(0, 36, 12, "Wstr < %u", GRAY_SENSOR_LINE_STRONG_MIN);
+                OLED_vsprint(0, 48, 12, "Bstr >= %u", GRAY_SENSOR_LINE_STRONG_MIN);
             } else {
                 OLED_vsprint(0, 0, 12, "WAIT WHITE");
                 OLED_vsprint(0, 12, 12, "Place all white");
@@ -311,6 +352,54 @@ static void uart_print_array(const char *name,
              "%s,%u,%u,%u,%u,%u,%u,%u,%u\r\n",
              name, values[0], values[1], values[2], values[3],
              values[4], values[5], values[6], values[7]);
+    uart0_sendStr(buffer);
+}
+
+static void uart_print_quality(const calibration_snapshot_t *snapshot)
+{
+    char buffer[128];
+    snprintf(buffer, sizeof(buffer),
+             "QUALITY strong_threshold=%u valid_mask=%02X\r\n",
+             GRAY_SENSOR_LINE_STRONG_MIN, snapshot->valid_mask);
+    uart0_sendStr(buffer);
+
+    for (uint8_t channel = 0U;
+         channel < GRAY_SENSOR_CHANNEL_COUNT;
+         channel++) {
+        uint16_t span = (snapshot->white_avg[channel] >
+                         snapshot->black_avg[channel]) ?
+            (uint16_t)(snapshot->white_avg[channel] -
+                       snapshot->black_avg[channel]) : 0U;
+        uint8_t pass = (snapshot->valid_mask &
+                        (uint8_t)(1U << channel)) ? 1U : 0U;
+        snprintf(buffer, sizeof(buffer),
+                 "QUALITY ch=%u span=%u wstr_max=%u bstr_min=%u pass=%u\r\n",
+                 (unsigned int)(channel + 1U), span,
+                 snapshot->white_strength_max[channel],
+                 snapshot->black_strength_min[channel], pass);
+        uart0_sendStr(buffer);
+    }
+}
+
+static void uart_print_config_macros(const calibration_snapshot_t *snapshot)
+{
+    char buffer[256];
+    snprintf(buffer, sizeof(buffer),
+             "#define GRAY_SENSOR_WHITE_VALUES \\\r\n"
+             "    {%uU,%uU,%uU,%uU,%uU,%uU,%uU,%uU}\r\n",
+             snapshot->white_avg[0], snapshot->white_avg[1],
+             snapshot->white_avg[2], snapshot->white_avg[3],
+             snapshot->white_avg[4], snapshot->white_avg[5],
+             snapshot->white_avg[6], snapshot->white_avg[7]);
+    uart0_sendStr(buffer);
+    snprintf(buffer, sizeof(buffer),
+             "#define GRAY_SENSOR_BLACK_VALUES \\\r\n"
+             "    {%uU,%uU,%uU,%uU,%uU,%uU,%uU,%uU}\r\n"
+             "#define GRAY_SENSOR_CALIBRATION_READY 1\r\n",
+             snapshot->black_avg[0], snapshot->black_avg[1],
+             snapshot->black_avg[2], snapshot->black_avg[3],
+             snapshot->black_avg[4], snapshot->black_avg[5],
+             snapshot->black_avg[6], snapshot->black_avg[7]);
     uart0_sendStr(buffer);
 }
 
@@ -342,20 +431,12 @@ static void uart_result_task(void *pvParameters)
                 uart_print_array("BLACK_AVG", snapshot.black_avg);
                 uart_print_array("BLACK_MIN", snapshot.black_min);
                 uart_print_array("BLACK_MAX", snapshot.black_max);
-                snprintf(buffer, sizeof(buffer),
-                         "static const uint16_t gray_white[8] = {%uU,%uU,%uU,%uU,%uU,%uU,%uU,%uU};\r\n",
-                         snapshot.white_avg[0], snapshot.white_avg[1],
-                         snapshot.white_avg[2], snapshot.white_avg[3],
-                         snapshot.white_avg[4], snapshot.white_avg[5],
-                         snapshot.white_avg[6], snapshot.white_avg[7]);
-                uart0_sendStr(buffer);
-                snprintf(buffer, sizeof(buffer),
-                         "static const uint16_t gray_black[8] = {%uU,%uU,%uU,%uU,%uU,%uU,%uU,%uU};\r\n",
-                         snapshot.black_avg[0], snapshot.black_avg[1],
-                         snapshot.black_avg[2], snapshot.black_avg[3],
-                         snapshot.black_avg[4], snapshot.black_avg[5],
-                         snapshot.black_avg[6], snapshot.black_avg[7]);
-                uart0_sendStr(buffer);
+                uart_print_quality(&snapshot);
+                if (snapshot.state == CAL_STATE_DONE) {
+                    uart_print_config_macros(&snapshot);
+                } else {
+                    uart0_sendStr("CONFIG_NOT_READY calibration quality failed\r\n");
+                }
             }
             last_state = snapshot.state;
         }
