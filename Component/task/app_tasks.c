@@ -247,6 +247,10 @@ static void tracking_task(void *pvParameters)
     NVIC_EnableIRQ(TIMER_0_INST_INT_IRQN);
     DL_TimerG_startCounter(TIMER_0_INST);
 
+    /* 循迹从活跃变停止的那个周期写一次 (0,0) 制动，之后不再干扰手动
+     * API 目标。用边沿而非持续写，避免停止后覆盖 set_wheel_speed_target。 */
+    static bool g_was_tracking = false;
+
     for (;;) {
         uint32_t notify_count = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
@@ -273,20 +277,19 @@ static void tracking_task(void *pvParameters)
         /* 停止状态也扫描并发布灰度预览，但不会覆盖其他模式速度目标。 */
         line_tracking_service_step_10ms();
 
-        if (line_tracking_service_is_active_snapshot()) {
-            line_tracking_service_state_t tracking;
-            if (!line_tracking_service_get_state(&tracking)) {
-                /* 状态队列异常时不能沿用上一周期轮速。 */
-                speed_service_emergency_stop();
-                (void)line_tracking_service_abort();
-            } else if (!tracking.active) {
-                /* 正常到达、用户中止或 service 故障都统一在胶水层归零。 */
-                (void)speed_service_set_target(0, 0);
-            } else if (!tracking.output_valid ||
-                       tracking.fault != LINE_TRACK_FAULT_NONE) {
+        line_tracking_service_state_t tracking;
+        if (!line_tracking_service_get_state(&tracking)) {
+            /* 状态队列异常时不能沿用上一周期轮速。 */
+            speed_service_emergency_stop();
+            (void)line_tracking_service_abort();
+            g_was_tracking = false;
+        } else if (tracking.active) {
+            if (!tracking.output_valid ||
+                tracking.fault != LINE_TRACK_FAULT_NONE) {
                 /* 活动状态却没有有效 base/turn，按控制链故障锁存制动。 */
                 speed_service_emergency_stop();
                 (void)line_tracking_service_abort();
+                g_was_tracking = false;
             } else {
                 /* 合成 left=base-turn、right=base+turn 后下发速度内环。 */
                 int32_t left_rpm = util_clamp_i64_to_i32(
@@ -294,7 +297,13 @@ static void tracking_task(void *pvParameters)
                 int32_t right_rpm = util_clamp_i64_to_i32(
                     (int64_t)tracking.base_rpm + tracking.turn_rpm);
                 (void)speed_service_set_target(left_rpm, right_rpm);
+                g_was_tracking = true;
             }
+        } else if (g_was_tracking) {
+            /* 刚从循迹变为停止（到达/中止/故障）：写一次 (0,0) 制动，
+             * 之后不再写，避免覆盖手动 set_wheel_speed_target 的目标。 */
+            (void)speed_service_set_target(0, 0);
+            g_was_tracking = false;
         }
 
         /* 即使 ADC/循迹故障也必须走到这里，让速度环执行停车目标。 */
