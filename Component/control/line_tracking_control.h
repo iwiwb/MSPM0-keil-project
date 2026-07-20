@@ -10,10 +10,6 @@
 #include "gray_sensor/gray_sensor.h"
 #include "pid/pid.h"
 
-/* 实测全白单路强度<=417，正常/边缘黑线>=4091；控制态与预览共用。 */
-#define LINE_TRACKING_CHANNEL_STRONG_MIN 1000U
-#define LINE_TRACKING_STRONG_CHANNEL_MAX 4U
-
 typedef struct {
     pid_pos_t steering_pid;       /**< 转向位置式 PID 实例 */
     int32_t kp_high_milli;        /**< 大偏差 Kp ×1000 */

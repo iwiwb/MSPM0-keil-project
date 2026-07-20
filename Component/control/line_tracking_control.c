@@ -160,7 +160,7 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
         if (strength > peak_strength) {
             peak_strength = (uint16_t)strength;
         }
-        if (strength >= LINE_TRACKING_CHANNEL_STRONG_MIN) {
+        if (strength >= GRAY_SENSOR_LINE_STRONG_MIN) {
             strong_channel_count++;
         }
         weighted_sum += (int64_t)strength * g_line_weights[channel] * 1024;
@@ -172,7 +172,7 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
     /* 使用无历史滞回的逐路强度判线：全白(0路强黑)和整片黑色/阴影
      * (5~8路强黑)都不能当作“居中黑线”；正常线宽实测为2路强黑。 */
     if (strong_channel_count > 0U &&
-        strong_channel_count <= LINE_TRACKING_STRONG_CHANNEL_MAX) {
+        strong_channel_count <= GRAY_SENSOR_LINE_STRONG_CHANNEL_MAX) {
         int32_t position = (int32_t)(weighted_sum / strength_sum);
 
         ctx->lost_ticks = 0U;

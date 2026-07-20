@@ -9,6 +9,10 @@
 #define GRAY_SENSOR_ADC_TIMEOUT_US            100U
 #define GRAY_SENSOR_MIN_CALIBRATION_SPAN       100U
 
+/* 无滞回判线阈值；生产循迹与标定质量校验必须保持一致。 */
+#define GRAY_SENSOR_LINE_STRONG_MIN           1000U
+#define GRAY_SENSOR_LINE_STRONG_CHANNEL_MAX      4U
+
 /* 传感器倒装后设为 1，使数组下标仍保持“左到右”。 */
 #define GRAY_SENSOR_REVERSE_ORDER              0
 

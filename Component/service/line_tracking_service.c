@@ -376,7 +376,7 @@ void line_tracking_service_step_10ms(void)
                 if (strength > line.line_peak_strength) {
                     line.line_peak_strength = strength;
                 }
-                if (strength >= LINE_TRACKING_CHANNEL_STRONG_MIN) {
+                if (strength >= GRAY_SENSOR_LINE_STRONG_MIN) {
                     line.strong_channel_count++;
                 }
             }
@@ -384,7 +384,7 @@ void line_tracking_service_step_10ms(void)
         line.line_detected = line.sensor_valid &&
                              line.strong_channel_count > 0U &&
                              line.strong_channel_count <=
-                                 LINE_TRACKING_STRONG_CHANNEL_MAX;
+                                 GRAY_SENSOR_LINE_STRONG_CHANNEL_MAX;
     }
 
     publish_state(&sensor, &line);
