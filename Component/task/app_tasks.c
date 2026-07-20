@@ -52,7 +52,7 @@
 
 /* ── 循迹应用参数：只决定按键默认行为，不属于循迹 PID 参数 ── */
 #define TRACKING_DEBUG_PRINT_ENABLE       1   /**< 1=每 100ms 输出 UART 遥测 */
-#define TRACKING_DEFAULT_BASE_RPM         50  /**< PB21 启动时使用的基础速度 */
+#define TRACKING_DEFAULT_BASE_RPM         150  /**< PB21 启动时使用的基础速度 */
 
 /*
  * PA18 可选择的定距档位（编码器累计计数平均值，非毫米/厘米）。

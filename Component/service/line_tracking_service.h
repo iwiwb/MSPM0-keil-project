@@ -53,7 +53,7 @@ bool line_tracking_service_init(void);
 /**
  * @brief  启动定距循迹：仅接收目标编码器计数和基础轮速。
  * @param  target_counts 目标编码器计数，必须大于 0
- * @param  base_rpm      两轮公共基础速度，1~100 RPM
+ * @param  base_rpm      两轮公共基础速度，1~150 RPM
  * @return true=START 命令已入队
  */
 bool line_tracking_service_start(int32_t target_counts,

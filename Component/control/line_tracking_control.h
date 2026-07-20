@@ -26,6 +26,9 @@ typedef struct {
     int32_t turn_slew_down_rpm;  /**< turn 减小/反向时每10ms最大变化量 */
     bool line_was_lost;           /**< 上周期是否丢线，用于重捕无扰切换 */
     uint8_t reacquire_blend_ticks; /**< 重捕后差速平滑窗口剩余周期 */
+    bool corner_direction_locked; /**< 丢线后锁住本次过弯turn方向 */
+    int8_t corner_turn_sign;      /**< 锁存的turn符号：-1/+1 */
+    uint8_t release_stable_ticks; /**< 连续满足出弯条件的10ms周期数 */
     int32_t last_turn;            /**< 上周期有效 turn，丢线时复用以延续进弯动作 */
     int32_t last_position;        /**< 上一周期黑线位置，用于丢线方向搜索 */
     int8_t search_direction;      /**< 丢线搜索方向：+1/-1 */

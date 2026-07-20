@@ -24,7 +24,10 @@
 #define LINE_TURN_SLEW_DOWN_DEFAULT   0
 #define LINE_TURN_LIMIT_DEFAULT_RPM   25   /* init 默认，set_base_rpm 后动态更新 */
 #define LINE_LOST_SEARCH_TICKS        500U
-#define LINE_LOST_SEARCH_TURN_RPM     12
+/* 丢线turn始终按启动基础速度同比缩放：50RPM->12，100RPM->24。 */
+#define LINE_LOST_SEARCH_TURN_PERCENT     24
+#define LINE_DIRECTION_RELEASE_POSITION   800
+#define LINE_DIRECTION_RELEASE_TICKS      5U
 /* 重捕后200ms内限制所有差速变化，避免边缘碰线时单轮目标突跳。 */
 #define LINE_REACQUIRE_BLEND_STEP_RPM 3
 #define LINE_REACQUIRE_BLEND_TICKS    20U
@@ -67,6 +70,9 @@ void line_tracking_control_reset(line_tracking_control_t *ctx)
     ctx->filtered_position = 0;
     ctx->line_was_lost = false;
     ctx->reacquire_blend_ticks = 0U;
+    ctx->corner_direction_locked = false;
+    ctx->corner_turn_sign = 0;
+    ctx->release_stable_ticks = 0U;
     ctx->last_turn = 0;
     ctx->kp_high_active = false;
     ctx->search_direction = 0;
@@ -89,6 +95,13 @@ void line_tracking_control_set_base_rpm(line_tracking_control_t *ctx,
         limit = ctx->turn_limit_override_rpm;
     }
     pid_pos_set_output_limit(&ctx->steering_pid, -limit, limit);
+}
+
+static int32_t lost_search_min_turn(const line_tracking_control_t *ctx)
+{
+    int32_t min_turn =
+        (ctx->base_rpm * LINE_LOST_SEARCH_TURN_PERCENT + 99) / 100;
+    return (min_turn < 1) ? 1 : min_turn;
 }
 
 static int32_t approach_turn(int32_t current,
@@ -188,10 +201,32 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
             ctx->filtered_position = position;
         }
         int32_t control_position = ctx->filtered_position;
-        if (position < -128) {
-            ctx->search_direction = -1;
-        } else if (position > 128) {
-            ctx->search_direction = 1;
+        /* 丢线后需连续确认50ms才结束方向锁存。车身仍有偏航时，重新
+         * 压线往往先表现为黑线稳定出现在转弯方向对侧，不一定先居中；
+         * 因此“已居中”或“稳定越过中心”都可解锁，单帧跳边不会。 */
+        if (ctx->corner_direction_locked) {
+            bool crossed_center = position != 0 &&
+                ((position < 0) == (ctx->corner_turn_sign < 0));
+            if (abs_position <= LINE_DIRECTION_RELEASE_POSITION ||
+                crossed_center) {
+                if (ctx->release_stable_ticks < LINE_DIRECTION_RELEASE_TICKS) {
+                    ctx->release_stable_ticks++;
+                }
+            } else {
+                ctx->release_stable_ticks = 0U;
+            }
+            if (ctx->release_stable_ticks >= LINE_DIRECTION_RELEASE_TICKS) {
+                ctx->corner_direction_locked = false;
+                ctx->corner_turn_sign = 0;
+                ctx->release_stable_ticks = 0U;
+            }
+        }
+        if (!ctx->corner_direction_locked) {
+            if (position < -128) {
+                ctx->search_direction = -1;
+            } else if (position > 128) {
+                ctx->search_direction = 1;
+            }
         }
         /* 正常循线只发布turn，不在纯算法层混入基础速度或轮速合成。 */
         out->line_detected = true;
@@ -225,6 +260,12 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
             control_position > -ctx->deadband) {
             requested_turn = 0;
         }
+        /* 锁存期间若边缘重捕给出反向turn，只允许原方向逐步回零，禁止
+         * 在尚未确认回到中心前反向打轮。 */
+        if (ctx->corner_direction_locked && requested_turn != 0 &&
+            ((requested_turn < 0) != (ctx->corner_turn_sign < 0))) {
+            requested_turn = 0;
+        }
         out->requested_turn_rpm = requested_turn;
         /* 边缘重捕第一帧既可能同向猛增，也可能随后反向。重捕后200ms内
          * 对所有turn变化限速；正常循线仍保持原始PD的即时响应。 */
@@ -250,11 +291,30 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
     ctx->lost_ticks++;
     ctx->line_was_lost = true;
     ctx->reacquire_blend_ticks = 0U;
+    /* 出弯释放必须建立在线连续可见的基础上；任一丢线帧都中断确认，
+     * 禁止把弯中多次闪现的反侧黑线跨段累计成一次成功回正。 */
+    ctx->release_stable_ticks = 0U;
     out->position = ctx->last_position;
     out->steering_error = -ctx->last_position;
-    /* 丢线时复用上一周期 turn，延续进弯动作。
-     * 直角弯丢线时 last_position 的左右语义失效(黑线在前方)，
-     * 按 position 算 turn 可能反向；复用上周期 turn 方向一定正确。 */
+    /* 首次丢线时锁存实际turn方向。后续即使边缘重捕的位置跳到另一侧，
+     * 也不能改变本次过弯的搜索方向。 */
+    if (!ctx->corner_direction_locked) {
+        if (ctx->last_turn > 0) {
+            ctx->corner_turn_sign = 1;
+        } else if (ctx->last_turn < 0) {
+            ctx->corner_turn_sign = -1;
+        } else {
+            if (ctx->search_direction == 0) {
+                ctx->search_direction = 1;
+            }
+            ctx->corner_turn_sign =
+                (ctx->search_direction < 0) ? 1 : -1;
+        }
+        ctx->corner_direction_locked = true;
+        ctx->release_stable_ticks = 0U;
+    }
+
+    /* 丢线时复用上一周期turn并沿锁存方向继续搜索。 */
     out->turn_rpm = ctx->last_turn;
     out->requested_turn_rpm = out->turn_rpm;
     pid_pos_reset(&ctx->steering_pid);
@@ -265,16 +325,15 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
         return;
     }
 
-    /* last_position 为 0 时没有明确方向，默认右侧搜索。 */
-    if (ctx->search_direction == 0) {
-        ctx->search_direction = 1;
-    }
-    /* 丢线前 turn 可能很小，至少提升到搜索转向量，避免近似直行冲线。 */
+    /* 丢线前turn可能很小；按启动速度比例补足搜索差速，并始终使用
+     * 首次丢线时锁存的方向。 */
+    int32_t min_search_turn = lost_search_min_turn(ctx);
     int32_t abs_turn = (out->turn_rpm < 0) ?
                        -out->turn_rpm : out->turn_rpm;
-    if (abs_turn < LINE_LOST_SEARCH_TURN_RPM) {
-        out->turn_rpm = (ctx->search_direction < 0) ?
-                        LINE_LOST_SEARCH_TURN_RPM : -LINE_LOST_SEARCH_TURN_RPM;
+    bool turn_direction_changed = out->turn_rpm != 0 &&
+        ((out->turn_rpm < 0) != (ctx->corner_turn_sign < 0));
+    if (abs_turn < min_search_turn || turn_direction_changed) {
+        out->turn_rpm = ctx->corner_turn_sign * min_search_turn;
         out->requested_turn_rpm = out->turn_rpm;
         ctx->last_turn = out->turn_rpm;
     }

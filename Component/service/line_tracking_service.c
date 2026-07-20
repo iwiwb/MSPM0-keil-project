@@ -48,18 +48,21 @@ static uint32_t g_run_ticks = 0U;
 /* 制动余量是定距实现细节，不通过上层启动API暴露。 */
 #define LINE_TRACKING_BRAKE_MARGIN_COUNTS 300
 /* 限制外部基础速度，避免错误参数直接产生不合理轮速目标。 */
-#define LINE_TRACKING_MAX_BASE_RPM       100
+#define LINE_TRACKING_MAX_BASE_RPM       150
 /* 10ms节拍下：1秒无编码器进度、60秒最长运行时间。 */
 #define LINE_NO_PROGRESS_LIMIT_TICKS     100U
 #define LINE_MAX_RUN_TICKS               6000U
-/* 偏差 800~2500 时，基础速度从满速线性降到弯道速度。
- * 调大可更快过弯，调小可更慢过弯；默认50%保持当前转弯速度。 */
-#define LINE_CORNER_SPEED_PERCENT          50
-#define LINE_SPEED_FULL_POSITION          800
-#define LINE_SPEED_CORNER_POSITION       2500
-#define LINE_BASE_ACCEL_RPM_PER_TICK         1  /* 出弯缓慢恢复，25->50需250ms */
-#define LINE_BASE_DECEL_RPM_PER_TICK         3  /* 进弯及时减速，50->25需90ms */
-#define LINE_CORNER_RECOVERY_TICKS         30U  /* 深弯后保持弯道速度300ms */
+/* 偏差800~2500时，基础速度从满速线性降到弯道速度。
+ * 比例负责低速档的相对调速，上限防止直线速度提高后弯道速度同步过高。 */
+#define LINE_CORNER_SPEED_PERCENT           50
+#define LINE_CORNER_SPEED_MAX_RPM           30
+#define LINE_SPEED_FULL_POSITION           800
+#define LINE_SPEED_CORNER_POSITION        2500
+#define LINE_BASE_ACCEL_RPM_PER_TICK          1  /* 出弯缓慢恢复 */
+/* 进弯减速率随请求速度缩放：50RPM时3，100RPM时6 RPM/10ms。 */
+#define LINE_BASE_DECEL_RPM_AT_REFERENCE      3
+#define LINE_BASE_DECEL_REFERENCE_RPM        50
+#define LINE_CORNER_RECOVERY_TICKS          30U  /* 深弯后保持弯道速度300ms */
 /* 最终轮速目标只限制加速，减速/制动立即执行，避免重捕后单轮突然提速。 */
 #define LINE_TRACKING_WHEEL_ACCEL_RPM_PER_TICK 2
 
@@ -101,6 +104,9 @@ static int32_t corner_base_target(int32_t requested_base)
 {
     int32_t corner_base =
         (requested_base * LINE_CORNER_SPEED_PERCENT) / 100;
+    if (corner_base > LINE_CORNER_SPEED_MAX_RPM) {
+        corner_base = LINE_CORNER_SPEED_MAX_RPM;
+    }
     return (corner_base < 1) ? 1 : corner_base;
 }
 
@@ -128,15 +134,24 @@ static int32_t tracking_base_target(int32_t requested_base,
     return requested_base - reduction;
 }
 
-/** 将基础速度向目标靠近：进弯及时减速，出弯更慢恢复以消除加速突变。 */
-static int32_t approach_base(int32_t current, int32_t target)
+/** 将基础速度向目标靠近：高速进弯更快减速，出弯仍缓慢恢复。 */
+static int32_t approach_base(int32_t current,
+                             int32_t target,
+                             int32_t requested_base)
 {
     if (current < target) {
         int32_t next = current + LINE_BASE_ACCEL_RPM_PER_TICK;
         return (next > target) ? target : next;
     }
     if (current > target) {
-        int32_t next = current - LINE_BASE_DECEL_RPM_PER_TICK;
+        int32_t decel_step =
+            (requested_base * LINE_BASE_DECEL_RPM_AT_REFERENCE +
+             LINE_BASE_DECEL_REFERENCE_RPM - 1) /
+            LINE_BASE_DECEL_REFERENCE_RPM;
+        if (decel_step < LINE_BASE_DECEL_RPM_AT_REFERENCE) {
+            decel_step = LINE_BASE_DECEL_RPM_AT_REFERENCE;
+        }
+        int32_t next = current - decel_step;
         return (next < target) ? target : next;
     }
     return current;
@@ -349,7 +364,8 @@ void line_tracking_service_step_10ms(void)
                     }
                 }
                 g_state.base_rpm = approach_base(g_state.base_rpm,
-                                                  target_base);
+                                                  target_base,
+                                                  g_requested_base_rpm);
                 g_state.output_valid = true;
             }
         }
