@@ -3,7 +3,7 @@
  * @brief   距离控制纯算法核心：匀速行驶 + 到点制动。
  *
  * @details 本模块不依赖 FreeRTOS、编码器驱动、TB6612，仅做纯运算。
- *          硬件与 RTOS 适配由 distance_service 负责：周期性读取速度环
+ *          硬件与 RTOS 适配由 line_tracking_service 负责：周期性读取速度环
  *          状态快照中的累计计数，传入本模块，取输出的左右轮 RPM 下发
  *          速度环。
  *

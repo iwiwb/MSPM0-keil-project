@@ -3,7 +3,7 @@
  * @brief   距离控制纯算法核心实现：匀速行驶 + 到点制动。
  *
  * @details 不依赖 FreeRTOS/编码器驱动/TB6612，仅做纯运算与状态机维护。
- *          调用方（distance_service）负责：
+ *          调用方（line_tracking_service）负责：
  *            - 周期性读取速度环状态快照中的累计计数，计算平均计数传入；
  *            - 取输出的左右轮 RPM 下发速度环；
  *            - update 返回 true 时由速度环的 (0,0) 目标触发制动。

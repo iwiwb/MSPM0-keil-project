@@ -625,16 +625,6 @@
               <FilePath>../Component/service/speed_service.h</FilePath>
             </File>
             <File>
-              <FileName>distance_service.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>../Component/service/distance_service.c</FilePath>
-            </File>
-            <File>
-              <FileName>distance_service.h</FileName>
-              <FileType>5</FileType>
-              <FilePath>../Component/service/distance_service.h</FilePath>
-            </File>
-            <File>
               <FileName>line_tracking_service.c</FileName>
               <FileType>1</FileType>
               <FilePath>../Component/service/line_tracking_service.c</FilePath>

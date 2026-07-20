@@ -11,26 +11,36 @@
 #include "pid/pid.h"
 
 typedef struct {
-    pid_pos_t steering_pid;
-    int32_t last_position;
-    int8_t search_direction;
-    uint16_t lost_ticks;
-    bool line_ever_detected;
+    pid_pos_t steering_pid;       /**< 转向位置式 PID 实例 */
+    int32_t last_position;        /**< 上一周期黑线位置，用于丢线方向搜索 */
+    int8_t search_direction;      /**< 丢线搜索方向：+1/-1 */
+    uint16_t lost_ticks;          /**< 连续丢线 10ms 周期计数 */
+    bool line_ever_detected;      /**< true=本次运行曾检测到黑线 */
 } line_tracking_control_t;
 
 /** 外环结果不含基础速度和左右轮目标，避免与速度内环耦合。 */
 typedef struct {
-    int32_t position;       /* 黑线加权位置，左负右正，范围约 ±7×1024 */
-    int32_t steering_error; /* PID误差，等于 -position */
-    int32_t turn_rpm;       /* 外环差速修正量，不包含基础速度 */
-    uint32_t line_strength;
-    bool sensor_valid;
-    bool line_detected;
-    bool stop_required;
+    int32_t position;       /**< 黑线加权位置，左负右正，范围约 ±7×1024 */
+    int32_t steering_error; /**< PID 误差，等于 -position */
+    int32_t turn_rpm;       /**< 外环差速修正量，不包含基础速度 */
+    uint32_t line_strength; /**< 黑线强度总和，用于判别检测质量 */
+    bool sensor_valid;      /**< true=本帧传感器与标定均有效 */
+    bool line_detected;     /**< true=本帧检测到黑线 */
+    bool stop_required;     /**< true=丢线搜索超时，调用方应停车 */
 } line_tracking_output_t;
 
+/** 初始化控制器：装入默认 PID 参数并清零运行时状态。 */
 void line_tracking_control_init(line_tracking_control_t *ctx);
+
+/** 复位运行时状态（丢线计数、搜索方向、PID 积分项），保留 PID 参数。 */
 void line_tracking_control_reset(line_tracking_control_t *ctx);
+
+/**
+ * @brief 用一帧灰度数据更新转向 PID，输出差速修正 turn_rpm。
+ * @param ctx     控制器状态
+ * @param sensor  本帧归一化灰度数据
+ * @param out     输出：位置/误差/差速/检测标志/停车请求
+ */
 void line_tracking_control_update(line_tracking_control_t *ctx,
                                   const gray_sensor_data_t *sensor,
                                   line_tracking_output_t *out);
