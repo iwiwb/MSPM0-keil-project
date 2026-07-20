@@ -12,7 +12,11 @@
 
 typedef struct {
     pid_pos_t steering_pid;       /**< 转向位置式 PID 实例 */
+    int32_t kp_high_milli;        /**< 大偏差 Kp ×1000 */
+    int32_t kp_low_milli;         /**< 小偏差 Kp ×1000 */
+    int32_t kp_switch_threshold;  /**< 偏差绝对值阈值，超过后切大 Kp */
     int32_t base_rpm;             /**< 本次启动基础速度，用于动态计算 turn 限幅 */
+    int32_t turn_limit_override_rpm; /**< >0=固定限幅，0=按 base 动态计算 */
     int32_t deadband;             /**< 位置死区，|pos|<死区时 turn=0，抑制直线小摆动 */
     int32_t last_turn;            /**< 上周期有效 turn，丢线时复用以延续进弯动作 */
     int32_t last_position;        /**< 上一周期黑线位置，用于丢线方向搜索 */
@@ -56,8 +60,17 @@ void line_tracking_control_set_gain(line_tracking_control_t *ctx,
                                     int32_t kd_milli);
 
 /**
+ * @brief 设置小偏差 Kp 与高低增益切换阈值。
+ * @param kp_low_milli 小偏差 Kp ×1000
+ * @param threshold    位置误差绝对值阈值，0=关闭分段增益
+ */
+void line_tracking_control_set_low_gain(line_tracking_control_t *ctx,
+                                        int32_t kp_low_milli,
+                                        int32_t threshold);
+
+/**
  * @brief 在线设置转向输出限幅（绝对值，覆盖动态限幅）。
- * @param limit_rpm  限幅绝对值，会同时设到 ±limit。
+ * @param limit_rpm  >0 固定限幅；0 恢复 base×1.5 动态限幅。
  */
 void line_tracking_control_set_turn_limit(line_tracking_control_t *ctx,
                                           int32_t limit_rpm);

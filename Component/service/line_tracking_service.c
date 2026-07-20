@@ -280,6 +280,13 @@ void line_tracking_service_set_pid(int32_t kp_milli, int32_t ki_milli,
     line_tracking_control_set_gain(&g_line_control, kp_milli, ki_milli, kd_milli);
 }
 
+void line_tracking_service_set_low_gain(int32_t kp_low_milli,
+                                        int32_t threshold)
+{
+    line_tracking_control_set_low_gain(&g_line_control,
+                                       kp_low_milli, threshold);
+}
+
 void line_tracking_service_set_turn_limit(int32_t limit_rpm)
 {
     line_tracking_control_set_turn_limit(&g_line_control, limit_rpm);

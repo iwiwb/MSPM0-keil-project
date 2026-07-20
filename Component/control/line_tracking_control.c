@@ -11,9 +11,12 @@
 #include <string.h>
 
 /* 初始参数仅用于低速落地验证，后续在安全调试分支中实测整定。 */
-#define LINE_PID_KP_MILLI             6
+#define LINE_PID_KP_HIGH_MILLI        10
+#define LINE_PID_KP_LOW_MILLI         7
+#define LINE_PID_KP_SWITCH_THRESHOLD  2500
 #define LINE_PID_KI_MILLI             0
-#define LINE_PID_KD_MILLI             12
+#define LINE_PID_KD_MILLI             10
+#define LINE_DEADBAND_DEFAULT         600
 #define LINE_TURN_LIMIT_DEFAULT_RPM   25   /* init 默认，set_base_rpm 后动态更新 */
 #define LINE_STRENGTH_MIN             800U
 #define LINE_LOST_SEARCH_TICKS        500U
@@ -29,9 +32,13 @@ void line_tracking_control_init(line_tracking_control_t *ctx)
         return;
     }
     memset(ctx, 0, sizeof(*ctx));
+    ctx->kp_high_milli = LINE_PID_KP_HIGH_MILLI;
+    ctx->kp_low_milli = LINE_PID_KP_LOW_MILLI;
+    ctx->kp_switch_threshold = LINE_PID_KP_SWITCH_THRESHOLD;
+    ctx->deadband = LINE_DEADBAND_DEFAULT;
     ctx->base_rpm = 0;
     pid_pos_init(&ctx->steering_pid,
-                 LINE_PID_KP_MILLI,
+                 ctx->kp_high_milli,
                  LINE_PID_KI_MILLI,
                  LINE_PID_KD_MILLI,
                  -LINE_TURN_LIMIT_DEFAULT_RPM,
@@ -59,8 +66,11 @@ void line_tracking_control_set_base_rpm(line_tracking_control_t *ctx,
     }
     ctx->base_rpm = base_rpm;
     /* turn_limit = base × 1.5，内轮可反转 base/2 实现急转。
-     * base 提高时限幅自动放大，不写死。 */
+     * 若调试命令设置了固定 override，START 不覆盖它。 */
     int32_t limit = (base_rpm * 3) / 2;
+    if (ctx->turn_limit_override_rpm > 0) {
+        limit = ctx->turn_limit_override_rpm;
+    }
     pid_pos_set_output_limit(&ctx->steering_pid, -limit, limit);
 }
 
@@ -72,16 +82,34 @@ void line_tracking_control_set_gain(line_tracking_control_t *ctx,
     if (ctx == NULL) {
         return;
     }
+    ctx->kp_high_milli = kp_milli;
     pid_pos_set_gain(&ctx->steering_pid, kp_milli, ki_milli, kd_milli);
+}
+
+void line_tracking_control_set_low_gain(line_tracking_control_t *ctx,
+                                        int32_t kp_low_milli,
+                                        int32_t threshold)
+{
+    if (ctx == NULL || kp_low_milli < 0) {
+        return;
+    }
+    ctx->kp_low_milli = kp_low_milli;
+    ctx->kp_switch_threshold = (threshold < 0) ? 0 : threshold;
 }
 
 void line_tracking_control_set_turn_limit(line_tracking_control_t *ctx,
                                           int32_t limit_rpm)
 {
-    if (ctx == NULL || limit_rpm <= 0) {
+    if (ctx == NULL) {
         return;
     }
-    pid_pos_set_output_limit(&ctx->steering_pid, -limit_rpm, limit_rpm);
+    ctx->turn_limit_override_rpm = (limit_rpm < 0) ? 0 : limit_rpm;
+    int32_t limit = ctx->turn_limit_override_rpm;
+    if (limit == 0) {
+        limit = (ctx->base_rpm > 0) ? (ctx->base_rpm * 3) / 2 :
+                LINE_TURN_LIMIT_DEFAULT_RPM;
+    }
+    pid_pos_set_output_limit(&ctx->steering_pid, -limit, limit);
 }
 
 void line_tracking_control_set_deadband(line_tracking_control_t *ctx,
@@ -137,6 +165,20 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
         out->line_detected = true;
         out->position = position;
         out->steering_error = -position;
+
+        /* 分段 Kp：小偏差柔和回正，大偏差快速过弯；共用同一 PID
+         * 状态，避免切换两个控制器时输出/历史误差跳变。 */
+        int32_t abs_error = (out->steering_error < 0) ?
+                            -out->steering_error : out->steering_error;
+        int32_t selected_kp = ctx->kp_low_milli;
+        if (ctx->kp_switch_threshold <= 0 ||
+            abs_error >= ctx->kp_switch_threshold) {
+            selected_kp = ctx->kp_high_milli;
+        }
+        pid_pos_set_gain(&ctx->steering_pid,
+                         selected_kp,
+                         ctx->steering_pid.ki_milli,
+                         ctx->steering_pid.kd_milli);
         out->turn_rpm = pid_pos_compute_error(&ctx->steering_pid,
                                               out->steering_error);
         /* 死区：直线小偏差时不修正，抑制回正欠阻尼振荡引起的左右摆动。

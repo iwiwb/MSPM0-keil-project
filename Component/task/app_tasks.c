@@ -451,8 +451,9 @@ static void debug_task(void *pvParameters)
 static void cmd_help(void)
 {
     uart0_sendStr(
-        "PIDL <kp> <ki> <kd>  set line PID (milli)\r\n"
-        "OUTL <rpm>           set turn limit\r\n"
+        "PIDL <kp> <ki> <kd>  set high-error PID (milli)\r\n"
+        "KPL <kp> <threshold>  set low-error Kp/threshold\r\n"
+        "OUTL <rpm>           turn limit; 0=dynamic\r\n"
         "DBL <pos>            set position deadband\r\n"
         "BASE <rpm>           set base speed\r\n"
         "DIST <counts>        set target distance\r\n"
@@ -479,6 +480,9 @@ static void cmd_execute(char *line)
     } else if (strcmp(cmd, "PIDL") == 0 && a1 && a2 && a3) {
         line_tracking_service_set_pid(atoi(a1), atoi(a2), atoi(a3));
         uart0_sendStr("OK PIDL\r\n");
+    } else if (strcmp(cmd, "KPL") == 0 && a1 && a2) {
+        line_tracking_service_set_low_gain(atoi(a1), atoi(a2));
+        uart0_sendStr("OK KPL\r\n");
     } else if (strcmp(cmd, "OUTL") == 0 && a1) {
         line_tracking_service_set_turn_limit(atoi(a1));
         uart0_sendStr("OK OUTL\r\n");
