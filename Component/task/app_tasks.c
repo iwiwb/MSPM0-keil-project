@@ -12,8 +12,7 @@
  * @details 本文件是应用层与 service/control 层之间的胶水层，职责：
  *          1. 创建所有 FreeRTOS 任务并启动调度器；
  *          2. 保存任务句柄，承担 ISR -> 任务通知的分发；
- *          3. 对外暴露统一的 app_tasks_* API，转发到对应 service，
- *             外部调用方无需感知 service 模块名与队列句柄；
+ *          3. 对外暴露统一的 app_tasks_* API，转发到对应 service；
  *          4. 合成循迹外环 base_rpm ± turn_rpm 为左右轮目标并下发；
  *          5. 仲裁手动/循迹两种运动模式，互斥写速度目标。
  *
@@ -21,8 +20,9 @@
  *          app_tasks -> service(FreeRTOS 适配) -> control(纯算法) -> pid
  *
  *          控制链路节拍（TIMG12 10ms 统一驱动）：
- *          TIMG12 -> GRAY_CTRL -> SPD_LOOP
+ *          TIMG12 -> TRACK -> SPD_LOOP
  *          外环先更新目标，再通知速度内环执行，避免时序错位。
+ *          KEY 任务独立 10ms 轮询按键，经模式仲裁启动/中止循迹。
  *
  *          安全原则：任一控制状态、通知节拍或任务创建异常都不得沿用
  *          旧轮速，故障路径必须锁存紧急制动；新的显式 START 命令才
@@ -33,6 +33,7 @@
 #include "task.h"
 #include "ti_msp_dl_config.h"
 #include "task/app_tasks.h"
+#include "common/util.h"
 #include "encoder/encoder.h"
 #include "led/key.h"
 #include "led/led.h"
@@ -41,7 +42,6 @@
 #include "service/speed_service.h"
 #include "tb6612/tb6612.h"
 #include "UART/uart0.h"
-#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -70,8 +70,8 @@ typedef enum {
 } motion_mode_t;
 
 /* ISR 通过任务句柄建立 TIMG12 → 外环 → 速度内环 的通知链。 */
-static TaskHandle_t g_control_task_handle = NULL;   /* GRAY_CTRL：TIMG12 通知 */
-static TaskHandle_t g_speed_loop_task_handle = NULL;/* SPD_LOOP：由 GRAY_CTRL 通知 */
+static TaskHandle_t g_tracking_task_handle = NULL;  /* TRACK：TIMG12 通知 */
+static TaskHandle_t g_speed_loop_task_handle = NULL;/* SPD_LOOP：由 TRACK 通知 */
 
 /* 下列变量会被多个任务读取，访问时必须使用临界区保护。 */
 static volatile motion_mode_t g_motion_mode = MOTION_MODE_IDLE;
@@ -169,7 +169,7 @@ bool app_tasks_start_line_tracking(int32_t target_counts, int32_t base_rpm)
 
     /*
      * 暂停任务调度，把"占用模式→投递 START→清 ESTOP"作为不可被
-     * control_task 插入的事务；硬件中断仍可响应，且队列操作不阻塞。
+     * tracking_task 插入的事务；硬件中断仍可响应，且队列操作不阻塞。
      */
     vTaskSuspendAll();
     if (motion_try_claim(MOTION_MODE_LINE_TRACKING)) {
@@ -198,7 +198,7 @@ bool app_tasks_abort_line_tracking(void)
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  对外状态快照 API：只读 getter，把 service 内部类型逐字段映射为
- *  应用层结构体，不暴露 PID/PWM/队列/service 内部枚举。
+ *  应用层结构体，不暴露 PID/PWM/队列等内部状态。
  * ═══════════════════════════════════════════════════════════════════════════ */
 
 /** 读取速度服务最近发布的实测速度、目标速度和停车状态快照。 */
@@ -214,20 +214,6 @@ bool app_tasks_get_wheel_speed(app_wheel_speed_t *out)
     out->right_target_rpm = state.right_target_rpm;
     out->stopped = state.stopped;
     return true;
-}
-
-/** 把 service 故障枚举映射为应用层 app_line_tracking_fault_t。 */
-static app_line_tracking_fault_t map_fault(line_tracking_fault_t fault)
-{
-    switch (fault) {
-    case LINE_TRACK_FAULT_NONE:        return APP_LINE_TRACK_FAULT_NONE;
-    case LINE_TRACK_FAULT_ADC:         return APP_LINE_TRACK_FAULT_ADC;
-    case LINE_TRACK_FAULT_CALIBRATION: return APP_LINE_TRACK_FAULT_CALIBRATION;
-    case LINE_TRACK_FAULT_LOST:        return APP_LINE_TRACK_FAULT_LOST;
-    case LINE_TRACK_FAULT_SPEED_STATE: return APP_LINE_TRACK_FAULT_SPEED_STATE;
-    case LINE_TRACK_FAULT_PROGRESS:    return APP_LINE_TRACK_FAULT_PROGRESS;
-    default:                           return APP_LINE_TRACK_FAULT_NONE;
-    }
 }
 
 /**
@@ -252,7 +238,7 @@ bool app_tasks_get_line_tracking_status(app_line_tracking_status_t *out)
     out->reached = state.reached;
     out->output_valid = state.output_valid;
     out->line_detected = state.line_detected;
-    out->fault = map_fault(state.fault);
+    out->fault = state.fault;
 
     taskENTER_CRITICAL();
     out->selected_distance_counts =
@@ -260,86 +246,6 @@ bool app_tasks_get_line_tracking_status(app_line_tracking_status_t *out)
     out->control_overruns = g_control_overruns;
     taskEXIT_CRITICAL();
     return true;
-}
-
-/* ═══════════════════════════════════════════════════════════════════════════
- *  控制任务内部辅助
- * ═══════════════════════════════════════════════════════════════════════════ */
-
-/** 将 64 位中间结果安全收敛到速度服务使用的 int32_t 范围。 */
-static int32_t clamp_i64_to_i32(int64_t value)
-{
-    if (value > INT32_MAX) {
-        return INT32_MAX;
-    }
-    if (value < INT32_MIN) {
-        return INT32_MIN;
-    }
-    return (int32_t)value;
-}
-
-/**
- * @brief  将循线外环的"基础速度 + 差速修正"合成为两轮速度目标。
- *
- * 该边界参考旧版角度闭环串速度闭环：line_tracking_control 只计算 turn，
- * line_tracking_service 只发布 base/turn，task 胶水层负责 base ± turn 并
- * 下发 speed_service，避免循线算法直接依赖两轮速度内环。
- */
-static bool apply_line_tracking_target(
-    const line_tracking_service_state_t *state)
-{
-    if (state == NULL || !state->active || !state->output_valid ||
-        state->fault != LINE_TRACK_FAULT_NONE) {
-        return false;
-    }
-
-    int32_t left_rpm = clamp_i64_to_i32(
-        (int64_t)state->base_rpm - state->turn_rpm);
-    int32_t right_rpm = clamp_i64_to_i32(
-        (int64_t)state->base_rpm + state->turn_rpm);
-    return speed_service_set_target(left_rpm, right_rpm);
-}
-
-/**
- * @brief  处理 PB21 启动/停止和 PA18 距离选择的按下沿。
- *
- * PB21 只调用 app_tasks 公开 API，不越过模式仲裁直接启动 service；
- * PA18 只允许在 IDLE 时切换距离档位。
- */
-static void handle_control_keys(void)
-{
-    static bool user_key_was = false;
-    static bool distance_key_was = false;
-    bool user_key_now = key_read_user();
-    bool distance_key_now = key_read_distance_select();
-    bool user_pressed = user_key_now && !user_key_was;
-    bool distance_pressed = distance_key_now && !distance_key_was;
-    motion_mode_t mode = motion_mode_get();
-
-    user_key_was = user_key_now;
-    distance_key_was = distance_key_now;
-
-    /* PA18：IDLE 时循环选择距离档位，一行取模即可。 */
-    if (distance_pressed && mode == MOTION_MODE_IDLE) {
-        g_distance_preset_index =
-            (uint8_t)((g_distance_preset_index + 1U) % TRACKING_PRESET_COUNT);
-    }
-
-    if (!user_pressed) {
-        return;
-    }
-
-    if (mode == MOTION_MODE_LINE_TRACKING) {
-        (void)app_tasks_abort_line_tracking();
-    } else if (mode == MOTION_MODE_MANUAL) {
-        (void)speed_service_set_target(0, 0);
-        motion_mode_set(MOTION_MODE_IDLE);
-    } else {
-        int32_t target = g_tracking_distance_presets[g_distance_preset_index];
-        /* PB21 只调用公开 API，不直接操作循线 service 或速度目标。 */
-        (void)app_tasks_start_line_tracking(target,
-                                            TRACKING_DEFAULT_BASE_RPM);
-    }
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -360,18 +266,66 @@ static void led_task(void *pvParameters)
 }
 
 /**
- * @brief  10ms 上层控制任务，也是串级控制的时序入口。
+ * @brief  按键任务（优先级 2）：10ms 轮询 PB21 启动/停止与 PA18 距离选择。
+ *
+ * PB21 只调用 app_tasks 公开 API，不越过模式仲裁直接启动 service；
+ * PA18 只允许在 IDLE 时切换距离档位。mode 仲裁用临界区保护，故按键
+ * 任务独立于 tracking_task 运行是安全的（tracking_task 下一周期读到新 mode）。
+ */
+static void key_task(void *pvParameters)
+{
+    (void)pvParameters;
+    static bool user_key_was = false;
+    static bool distance_key_was = false;
+
+    for (;;) {
+        bool user_key_now = key_read_user();
+        bool distance_key_now = key_read_distance_select();
+        bool user_pressed = user_key_now && !user_key_was;
+        bool distance_pressed = distance_key_now && !distance_key_was;
+        motion_mode_t mode = motion_mode_get();
+
+        user_key_was = user_key_now;
+        distance_key_was = distance_key_now;
+
+        /* PA18：IDLE 时循环选择距离档位，一行取模即可。 */
+        if (distance_pressed && mode == MOTION_MODE_IDLE) {
+            g_distance_preset_index =
+                (uint8_t)((g_distance_preset_index + 1U) % TRACKING_PRESET_COUNT);
+        }
+
+        if (user_pressed) {
+            if (mode == MOTION_MODE_LINE_TRACKING) {
+                (void)app_tasks_abort_line_tracking();
+            } else if (mode == MOTION_MODE_MANUAL) {
+                (void)speed_service_set_target(0, 0);
+                motion_mode_set(MOTION_MODE_IDLE);
+            } else {
+                int32_t target =
+                    g_tracking_distance_presets[g_distance_preset_index];
+                /* PB21 只调用公开 API，不直接操作循线 service 或速度目标。 */
+                (void)app_tasks_start_line_tracking(target,
+                                                    TRACKING_DEFAULT_BASE_RPM);
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+/**
+ * @brief  10ms 循迹外环任务，也是串级控制的时序入口。
  *
  * 执行顺序固定为：
  * 1. 等待 TIMG12 通知并检查通知是否积压；
- * 2. 处理 ESTOP 恢复状态和按键命令；
+ * 2. 处理 ESTOP 恢复状态；
  * 3. 更新灰度循迹服务；
- * 4. 将本周期最新轮速目标写入 speed_service；
+ * 4. 将本周期最新轮速目标（base ± turn）合成并写入 speed_service；
  * 5. 最后通知 SPD_LOOP 执行速度内环。
  *
  * 任何分支都不能在非零旧目标仍有效时跳过速度任务通知。
  */
-static void control_task(void *pvParameters)
+static void tracking_task(void *pvParameters)
 {
     (void)pvParameters;
 
@@ -406,8 +360,6 @@ static void control_task(void *pvParameters)
             motion_mode_set(MOTION_MODE_IDLE);
         }
 
-        /* 按键可能改变运动模式，因此处理后重新获取本周期模式快照。 */
-        handle_control_keys();
         motion_mode_t mode = motion_mode_get();
 
         /* 停止状态也扫描并发布灰度预览，但不会覆盖其他模式速度目标。 */
@@ -424,11 +376,19 @@ static void control_task(void *pvParameters)
                 /* 正常到达、用户中止或 service 故障都统一在胶水层归零。 */
                 (void)speed_service_set_target(0, 0);
                 motion_mode_set(MOTION_MODE_IDLE);
-            } else if (!apply_line_tracking_target(&tracking)) {
+            } else if (!tracking.output_valid ||
+                       tracking.fault != LINE_TRACK_FAULT_NONE) {
                 /* 活动状态却没有有效 base/turn，按控制链故障锁存制动。 */
                 speed_service_emergency_stop();
                 (void)line_tracking_service_abort();
                 motion_mode_set(MOTION_MODE_IDLE);
+            } else {
+                /* 合成 left=base-turn、right=base+turn 后下发速度内环。 */
+                int32_t left_rpm = util_clamp_i64_to_i32(
+                    (int64_t)tracking.base_rpm - tracking.turn_rpm);
+                int32_t right_rpm = util_clamp_i64_to_i32(
+                    (int64_t)tracking.base_rpm + tracking.turn_rpm);
+                (void)speed_service_set_target(left_rpm, right_rpm);
             }
         }
 
@@ -442,7 +402,7 @@ static void control_task(void *pvParameters)
 /**
  * @brief  双轮速度内环任务。
  *
- * 正常情况下每次只收到 GRAY_CTRL 发来的一个 10ms 通知。连续 30ms 无
+ * 正常情况下每次只收到 TRACK 发来的一个 10ms 通知。连续 30ms 无
  * 通知或一次取到多个通知均说明串级节拍异常，必须锁存 ESTOP 而不能
  * 压缩执行。
  */
@@ -461,16 +421,16 @@ static void speed_loop_task(void *pvParameters)
 }
 
 /** 将循迹故障枚举转换为 OLED 使用的短字符串。 */
-static const char *fault_name(app_line_tracking_fault_t fault)
+static const char *fault_name(line_tracking_fault_t fault)
 {
     switch (fault) {
-    case APP_LINE_TRACK_FAULT_NONE:        return "OK";
-    case APP_LINE_TRACK_FAULT_ADC:         return "ADC";
-    case APP_LINE_TRACK_FAULT_CALIBRATION: return "CAL";
-    case APP_LINE_TRACK_FAULT_LOST:        return "LOST";
-    case APP_LINE_TRACK_FAULT_SPEED_STATE: return "SPD";
-    case APP_LINE_TRACK_FAULT_PROGRESS:    return "MOVE";
-    default:                               return "UNK";
+    case LINE_TRACK_FAULT_NONE:        return "OK";
+    case LINE_TRACK_FAULT_ADC:         return "ADC";
+    case LINE_TRACK_FAULT_CALIBRATION: return "CAL";
+    case LINE_TRACK_FAULT_LOST:        return "LOST";
+    case LINE_TRACK_FAULT_SPEED_STATE: return "SPD";
+    case LINE_TRACK_FAULT_PROGRESS:    return "MOVE";
+    default:                           return "UNK";
     }
 }
 
@@ -567,7 +527,7 @@ static void debug_task(void *pvParameters)
  * @brief  初始化服务、创建全部应用任务并启动 FreeRTOS 调度器。
  *
  * 控制链任一服务或任务创建失败都立即制动并停止启动；只有所有任务均
- * 创建成功后才启动调度器和由 GRAY_CTRL 负责启动的 TIMG12 节拍。
+ * 创建成功后才启动调度器和由 TRACK 负责启动的 TIMG12 节拍。
  */
 void app_tasks_start(void)
 {
@@ -578,13 +538,16 @@ void app_tasks_start(void)
 
     BaseType_t create_ok = pdPASS;
 
-    /* SPD_LOOP 优先级高于 GRAY_CTRL，使外环通知后速度内环立即抢占执行。 */
-    if (xTaskCreate(control_task, "GRAY_CTRL", 768, NULL, 3,
-                    &g_control_task_handle) != pdPASS) {
+    /* SPD_LOOP 优先级高于 TRACK，使外环通知后速度内环立即抢占执行。 */
+    if (xTaskCreate(tracking_task, "TRACK", 768, NULL, 3,
+                    &g_tracking_task_handle) != pdPASS) {
         create_ok = pdFAIL;
     }
     if (xTaskCreate(speed_loop_task, "SPD_LOOP", 512, NULL, 4,
                     &g_speed_loop_task_handle) != pdPASS) {
+        create_ok = pdFAIL;
+    }
+    if (xTaskCreate(key_task, "KEY", 192, NULL, 2, NULL) != pdPASS) {
         create_ok = pdFAIL;
     }
     if (xTaskCreate(oled_task, "OLED", 512, NULL, 1, NULL) != pdPASS) {
@@ -632,7 +595,7 @@ void GROUP1_IRQHandler(void)
 }
 
 /**
- * @brief  TIMG12 10ms 中断：只通知 GRAY_CTRL 任务。
+ * @brief  TIMG12 10ms 中断：只通知 TRACK 任务。
  *
  * 灰度采集、按键和 PID 均在任务上下文执行，避免在 ISR 中阻塞。
  */
@@ -640,8 +603,8 @@ void TIMER_0_INST_IRQHandler(void)
 {
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
     if (DL_TimerG_getPendingInterrupt(TIMER_0_INST) == DL_TIMER_IIDX_ZERO &&
-        g_control_task_handle != NULL) {
-        vTaskNotifyGiveFromISR(g_control_task_handle,
+        g_tracking_task_handle != NULL) {
+        vTaskNotifyGiveFromISR(g_tracking_task_handle,
                                &xHigherPriorityTaskWoken);
     }
     portYIELD_FROM_ISR(xHigherPriorityTaskWoken);

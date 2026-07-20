@@ -9,12 +9,25 @@
 #ifndef COMMON_UTIL_H
 #define COMMON_UTIL_H
 
+#include <limits.h>
 #include <stdint.h>
 
 /** @brief 32 位有符号整数取绝对值（避免各模块重复实现）。 */
 static inline int32_t util_abs_i32(int32_t value)
 {
     return (value < 0) ? -value : value;
+}
+
+/** @brief 将 64 位整数安全收敛到 int32_t 范围（溢出截断到极值）。 */
+static inline int32_t util_clamp_i64_to_i32(int64_t value)
+{
+    if (value > INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (value < INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (int32_t)value;
 }
 
 #endif /* COMMON_UTIL_H */
