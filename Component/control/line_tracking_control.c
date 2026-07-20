@@ -83,6 +83,15 @@ void line_tracking_control_set_turn_limit(line_tracking_control_t *ctx,
     pid_pos_set_output_limit(&ctx->steering_pid, -limit_rpm, limit_rpm);
 }
 
+void line_tracking_control_set_deadband(line_tracking_control_t *ctx,
+                                        int32_t deadband)
+{
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->deadband = (deadband < 0) ? 0 : deadband;
+}
+
 void line_tracking_control_update(line_tracking_control_t *ctx,
                                   const gray_sensor_data_t *sensor,
                                   line_tracking_output_t *out)
@@ -129,6 +138,12 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
         out->steering_error = -position;
         out->turn_rpm = pid_pos_compute_error(&ctx->steering_pid,
                                               out->steering_error);
+        /* 死区：直线小偏差时不修正，抑制回正欠阻尼振荡引起的左右摆动。 */
+        if (ctx->deadband > 0 && position < ctx->deadband &&
+            position > -ctx->deadband) {
+            out->turn_rpm = 0;
+            pid_pos_reset(&ctx->steering_pid);
+        }
         return;
     }
 

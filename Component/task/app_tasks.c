@@ -453,6 +453,7 @@ static void cmd_help(void)
     uart0_sendStr(
         "PIDL <kp> <ki> <kd>  set line PID (milli)\r\n"
         "OUTL <rpm>           set turn limit\r\n"
+        "DBL <pos>            set position deadband\r\n"
         "BASE <rpm>           set base speed\r\n"
         "DIST <counts>        set target distance\r\n"
         "START                start tracking(BASE+DIST)\r\n"
@@ -481,6 +482,9 @@ static void cmd_execute(char *line)
     } else if (strcmp(cmd, "OUTL") == 0 && a1) {
         line_tracking_service_set_turn_limit(atoi(a1));
         uart0_sendStr("OK OUTL\r\n");
+    } else if (strcmp(cmd, "DBL") == 0 && a1) {
+        line_tracking_service_set_deadband(atoi(a1));
+        uart0_sendStr("OK DBL\r\n");
     } else if (strcmp(cmd, "BASE") == 0 && a1) {
         g_tune_base_rpm = atoi(a1);
         uart0_sendStr("OK BASE\r\n");

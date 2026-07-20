@@ -91,4 +91,9 @@ void line_tracking_service_set_pid(int32_t kp_milli, int32_t ki_milli,
  */
 void line_tracking_service_set_turn_limit(int32_t limit_rpm);
 
+/**
+ * @brief  在线设置位置死区（调试用，抑制直线小摆动）。
+ */
+void line_tracking_service_set_deadband(int32_t deadband);
+
 #endif /* LINE_TRACKING_SERVICE_H */

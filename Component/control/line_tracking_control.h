@@ -13,6 +13,7 @@
 typedef struct {
     pid_pos_t steering_pid;       /**< 转向位置式 PID 实例 */
     int32_t base_rpm;             /**< 本次启动基础速度，用于动态计算 turn 限幅 */
+    int32_t deadband;             /**< 位置死区，|pos|<死区时 turn=0，抑制直线小摆动 */
     int32_t last_position;        /**< 上一周期黑线位置，用于丢线方向搜索 */
     int8_t search_direction;      /**< 丢线搜索方向：+1/-1 */
     uint16_t lost_ticks;          /**< 连续丢线 10ms 周期计数 */
@@ -59,6 +60,13 @@ void line_tracking_control_set_gain(line_tracking_control_t *ctx,
  */
 void line_tracking_control_set_turn_limit(line_tracking_control_t *ctx,
                                           int32_t limit_rpm);
+
+/**
+ * @brief 设置位置死区（调试用）。
+ * @param deadband  |pos| 小于此值时 turn=0，抑制直线小摆动。0=关闭。
+ */
+void line_tracking_control_set_deadband(line_tracking_control_t *ctx,
+                                        int32_t deadband);
 
 /**
  * @brief 用一帧灰度数据更新转向 PID，输出差速修正 turn_rpm。

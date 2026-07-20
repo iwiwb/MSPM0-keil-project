@@ -283,3 +283,8 @@ void line_tracking_service_set_turn_limit(int32_t limit_rpm)
 {
     line_tracking_control_set_turn_limit(&g_line_control, limit_rpm);
 }
+
+void line_tracking_service_set_deadband(int32_t deadband)
+{
+    line_tracking_control_set_deadband(&g_line_control, deadband);
+}
