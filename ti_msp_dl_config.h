@@ -190,15 +190,15 @@ bool SYSCFG_DL_SYSCTL_SYSPLL_init(void);
 /* Port definition for Pin Group GPIO_GRAY_ADDRESS */
 #define GPIO_GRAY_ADDRESS_PORT                                           (GPIOB)
 
-/* Defines for PIN_AD0: GPIOB.23 with pinCMx 51 on package pin 22 */
-#define GPIO_GRAY_ADDRESS_PIN_AD0_PIN                           (DL_GPIO_PIN_23)
-#define GPIO_GRAY_ADDRESS_PIN_AD0_IOMUX                          (IOMUX_PINCM51)
-/* Defines for PIN_AD1: GPIOB.26 with pinCMx 57 on package pin 28 */
-#define GPIO_GRAY_ADDRESS_PIN_AD1_PIN                           (DL_GPIO_PIN_26)
-#define GPIO_GRAY_ADDRESS_PIN_AD1_IOMUX                          (IOMUX_PINCM57)
-/* Defines for PIN_AD2: GPIOB.27 with pinCMx 58 on package pin 29 */
-#define GPIO_GRAY_ADDRESS_PIN_AD2_PIN                           (DL_GPIO_PIN_27)
-#define GPIO_GRAY_ADDRESS_PIN_AD2_IOMUX                          (IOMUX_PINCM58)
+/* Defines for PIN_AD0: GPIOB.0 with pinCMx 12 on package pin 47 */
+#define GPIO_GRAY_ADDRESS_PIN_AD0_PIN                            (DL_GPIO_PIN_0)
+#define GPIO_GRAY_ADDRESS_PIN_AD0_IOMUX                          (IOMUX_PINCM12)
+/* Defines for PIN_AD1: GPIOB.1 with pinCMx 13 on package pin 48 */
+#define GPIO_GRAY_ADDRESS_PIN_AD1_PIN                            (DL_GPIO_PIN_1)
+#define GPIO_GRAY_ADDRESS_PIN_AD1_IOMUX                          (IOMUX_PINCM13)
+/* Defines for PIN_AD2: GPIOB.10 with pinCMx 27 on package pin 62 */
+#define GPIO_GRAY_ADDRESS_PIN_AD2_PIN                           (DL_GPIO_PIN_10)
+#define GPIO_GRAY_ADDRESS_PIN_AD2_IOMUX                          (IOMUX_PINCM27)
 /* Port definition for Pin Group GPIO_OLED_SW_I2C */
 #define GPIO_OLED_SW_I2C_PORT                                            (GPIOA)
 

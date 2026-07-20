@@ -24,7 +24,7 @@ static void prvSetupHardware(void)
 int main(void)
 {
     prvSetupHardware();
-    uart0_sendStr("Gray sensor calibration | OUT=PB25/A0_4 | motor disabled\r\n");
+    uart0_sendStr("Gray calibration | OUT=PB25 | AD0/1/2=PB0/PB1/PB10 | motor disabled\r\n");
     app_tasks_start();
     while (1) {}
 }

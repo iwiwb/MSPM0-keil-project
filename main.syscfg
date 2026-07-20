@@ -67,11 +67,11 @@ GPIO2.$name                         = "GPIO_GRAY_ADDRESS";
 GPIO2.port                          = "PORTB";
 GPIO2.associatedPins.create(3);
 GPIO2.associatedPins[0].$name       = "PIN_AD0";
-GPIO2.associatedPins[0].pin.$assign = "PB23";
+GPIO2.associatedPins[0].pin.$assign = "PB0";
 GPIO2.associatedPins[1].$name       = "PIN_AD1";
-GPIO2.associatedPins[1].pin.$assign = "PB26";
+GPIO2.associatedPins[1].pin.$assign = "PB1";
 GPIO2.associatedPins[2].$name       = "PIN_AD2";
-GPIO2.associatedPins[2].pin.$assign = "PB27";
+GPIO2.associatedPins[2].pin.$assign = "PB10";
 
 GPIO3.$name                         = "GPIO_OLED_SW_I2C";
 GPIO3.associatedPins.create(2);
