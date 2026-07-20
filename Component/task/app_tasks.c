@@ -232,36 +232,61 @@ static void key_task(void *pvParameters)
 }
 
 /**
- * @brief  10ms 循迹外环任务，也是串级控制的时序入口。
+ * @brief  10ms循迹控制链的调度器、安全仲裁器和速度目标胶水层。
  *
- * 执行顺序固定为：
- * 1. 等待 TIMG12 通知并检查通知是否积压；
- * 2. 处理 ESTOP 恢复状态；
- * 3. 更新灰度循迹服务；
- * 4. 将本周期最新轮速目标（base ± turn）合成并写入 speed_service；
- * 5. 最后通知 SPD_LOOP 执行速度内环。
+ * @details 这里不实现灰度位置算法或速度PID，而是把三个独立模块按固定
+ * 顺序串起来：
  *
- * 任何分支都不能在非零旧目标仍有效时跳过速度任务通知。
+ * @code
+ * TIMG12 10ms ISR
+ *   -> tracking_task
+ *      1. line_tracking_service_step_10ms()
+ *         扫描灰度、计算PD turn、监督丢线/定距/无进度故障
+ *      2. left=base-turn，right=base+turn
+ *         对最终轮速做只限加速整形并写入speed_service目标队列
+ *      3. xTaskNotifyGive(SPD_LOOP)
+ *         通知速度环读取本周期最新目标，再采编码器/更新PWM
+ * @endcode
+ *
+ * 代码较多主要来自四类安全职责，而不是循迹算法本身：
+ * - 检测10ms通知积压，禁止补跑已经过时的控制周期；
+ * - 同步循迹状态和速度服务ESTOP，防止上层仍显示active；
+ * - 校验service状态快照，禁止异常时复用上一周期非零轮速；
+ * - 在循迹结束的边沿只发送一次(0,0)，避免持续覆盖其他运动接口。
+ *
+ * 无论正常、丢线还是故障，只要本轮没有提前进入积压处理分支，函数末尾
+ * 都会通知SPD_LOOP；否则速度内环可能继续保持上一次PWM，形成失控风险。
  */
 static void tracking_task(void *pvParameters)
 {
     (void)pvParameters;
 
+    /* TRACK任务创建完成后才开启10ms节拍，避免ISR在任务句柄、队列和
+     * service尚未就绪时发通知。清除挂起位可防止启用后立刻消费旧中断。 */
     NVIC_SetPriority(TIMER_0_INST_INT_IRQN, 3);
     NVIC_ClearPendingIRQ(TIMER_0_INST_INT_IRQN);
     NVIC_EnableIRQ(TIMER_0_INST_INT_IRQN);
     DL_TimerG_startCounter(TIMER_0_INST);
 
-    /* 循迹从活跃变停止的那个周期写一次 (0,0) 制动，之后不再干扰手动
-     * API 目标。用边沿而非持续写，避免停止后覆盖 set_wheel_speed_target。 */
+    /* g_was_tracking用于检测active:true->false的下降沿。下降沿必须写一次
+     * (0,0)制动；停止后不能每10ms持续写零，否则会覆盖其他模块随后通过
+     * app_tasks_set_wheel_speed_target()下发的手动目标。
+     *
+     * g_applied_*保存最终实际下发的轮速目标，是“只限加速”整形器的状态。
+     * 它与service中的base/turn不同：base/turn是本周期理想外环输出，
+     * g_applied_*是考虑平滑后真正交给速度内环的目标。 */
     static bool g_was_tracking = false;
     static int32_t g_applied_left_rpm = 0;
     static int32_t g_applied_right_rpm = 0;
 
     for (;;) {
+        /* 每个TIMG12中断只应产生一次通知。pdTRUE会一次取走并清空累计值：
+         * 正常值为1；大于1说明任务曾被阻塞超过10ms，控制输入已经过期。 */
         uint32_t notify_count = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
-        /* 通知积压表示 10ms 实时约束已经破坏：不重放过期周期，立即停车。 */
+        /* 不能循环补算积压周期：灰度位置和编码器状态都是“现在”的数据，
+         * 重放旧周期只会连续输出错误控制量。因此记录超期、锁存ESTOP，
+         * 让service消费ABORT并刷新停车快照，再唤醒一次速度环执行制动。 */
         if (notify_count > 1U) {
             g_control_overruns += notify_count - 1U;
             speed_service_emergency_stop();
@@ -272,39 +297,53 @@ static void tracking_task(void *pvParameters)
             if (g_speed_loop_task_handle != NULL) {
                 xTaskNotifyGive(g_speed_loop_task_handle);
             }
+            /* 本周期已走故障停车专用路径，不能再执行普通目标合成。 */
             continue;
         }
 
-        /* 速度任务独立触发 ESTOP 后，上层同步撤销循迹运行状态。 */
+        /* SPD_LOOP也能因30ms心跳超时、通知异常等独立锁存ESTOP。
+         * 若只停电机而不撤销循迹，service会继续保持active并生成非零目标；
+         * 因此这里把底层ESTOP向上同步成一次ABORT。 */
         if (speed_service_is_emergency_stopped() &&
             line_tracking_service_is_active_snapshot()) {
             (void)line_tracking_service_abort();
         }
 
-        /* 停止状态也扫描并发布灰度预览，但不会覆盖其他模式速度目标。 */
+        /* service是本周期唯一的外环入口。即使当前未循迹也必须调用，
+         * 这样OLED/UART仍能看到实时灰度预览；停止态不会推进PD或下发轮速。 */
         line_tracking_service_step_10ms();
 
+        /* service通过长度1快照队列发布一致的base/turn/active/fault。
+         * task只消费完整快照，不直接读取service内部全局变量，避免撕裂。 */
         line_tracking_service_state_t tracking;
         if (!line_tracking_service_get_state(&tracking)) {
-            /* 状态队列异常时不能沿用上一周期轮速。 */
+            /* 队列未创建、为空或读取失败时，上一周期目标是否安全已不可知。
+             * 按fail-safe原则立即ESTOP，同时清除胶水层保存的整形状态。 */
             speed_service_emergency_stop();
             (void)line_tracking_service_abort();
             g_was_tracking = false;
             g_applied_left_rpm = 0;
             g_applied_right_rpm = 0;
         } else if (tracking.active) {
+            /* active只表示循迹状态机正在运行；output_valid才表示本周期已经
+             * 成功获得可用传感器、距离和base/turn。两者必须同时成立。 */
             if (!tracking.output_valid ||
                 tracking.fault != LINE_TRACK_FAULT_NONE) {
-                /* 活动状态却没有有效 base/turn，按控制链故障锁存制动。 */
+                /* active却无有效输出，或已带故障码，禁止复用上一帧目标。 */
                 speed_service_emergency_stop();
                 (void)line_tracking_service_abort();
                 g_was_tracking = false;
             } else {
-                /* 合成 left=base-turn、right=base+turn 后下发速度内环。 */
+                /* 外环只输出公共前进量base和差速修正turn：
+                 * turn>0时左轮减速、右轮加速；turn<0时方向相反。
+                 * 使用int64_t中间值并收敛到int32_t，避免极端参数溢出。 */
                 int32_t left_rpm = util_clamp_i64_to_i32(
                     (int64_t)tracking.base_rpm - tracking.turn_rpm);
                 int32_t right_rpm = util_clamp_i64_to_i32(
                     (int64_t)tracking.base_rpm + tracking.turn_rpm);
+                /* 重捕线时base恢复与turn变化可能叠加，使某一轮目标突然增大。
+                 * service整形器只限制“加速”，减速、跨零回零和制动立即生效，
+                 * 因此既改善观感，又不削弱进弯时内轮快速减速的能力。 */
                 g_applied_left_rpm =
                     line_tracking_service_limit_wheel_accel(
                         g_applied_left_rpm, left_rpm);
@@ -316,15 +355,17 @@ static void tracking_task(void *pvParameters)
                 g_was_tracking = true;
             }
         } else if (g_was_tracking) {
-            /* 刚从循迹变为停止（到达/中止/故障）：写一次 (0,0) 制动，
-             * 之后不再写，避免覆盖手动 set_wheel_speed_target 的目标。 */
+            /* 当前快照inactive且上一周期仍在循迹，说明发生完成/按键中止/
+             * 故障退出。只在这个下降沿写一次(0,0)并清空整形历史。 */
             (void)speed_service_set_target(0, 0);
             g_was_tracking = false;
             g_applied_left_rpm = 0;
             g_applied_right_rpm = 0;
         }
 
-        /* 即使 ADC/循迹故障也必须走到这里，让速度环执行停车目标。 */
+        /* 严格保持“外环先更新目标，内环后消费目标”的级联顺序。
+         * 即使本周期刚停车也必须通知SPD_LOOP，使(0,0)尽快变成TB6612制动；
+         * 若句柄为空说明启动尚不完整，此处只防御性跳过，初始化流程会报错。 */
         if (g_speed_loop_task_handle != NULL) {
             xTaskNotifyGive(g_speed_loop_task_handle);
         }
