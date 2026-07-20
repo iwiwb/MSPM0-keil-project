@@ -41,6 +41,7 @@ static line_tracking_service_state_t g_state;
 static int32_t g_requested_base_rpm = 0;
 static int32_t g_last_average_count = 0;
 static uint16_t g_no_progress_ticks = 0U;
+static uint16_t g_corner_recovery_ticks = 0U;
 static uint32_t g_run_ticks = 0U;
 
 /* 制动余量是定距实现细节，不通过上层启动API暴露。 */
@@ -54,6 +55,7 @@ static uint32_t g_run_ticks = 0U;
 #define LINE_SPEED_FULL_POSITION          800
 #define LINE_SPEED_HALF_POSITION         2500
 #define LINE_BASE_SLEW_RPM_PER_TICK        3
+#define LINE_CORNER_RECOVERY_TICKS        30U  /* 深弯后半速保持300ms */
 
 static int32_t average_count(const speed_service_state_t *speed)
 {
@@ -172,6 +174,7 @@ bool line_tracking_service_init(void)
     g_requested_base_rpm = 0;
     g_last_average_count = 0;
     g_no_progress_ticks = 0U;
+    g_corner_recovery_ticks = 0U;
     g_run_ticks = 0U;
     publish_state(NULL, NULL);
     return true;
@@ -239,6 +242,7 @@ void line_tracking_service_step_10ms(void)
                                                 command.base_rpm);
             g_last_average_count = average_count(&speed);
             g_no_progress_ticks = 0U;
+            g_corner_recovery_ticks = 0U;
             g_run_ticks = 0U;
             g_state.active = distance_control_is_active(&g_distance_control);
             g_state.reached = distance_control_is_reached(&g_distance_control);
@@ -275,11 +279,22 @@ void line_tracking_service_step_10ms(void)
                               LINE_TRACK_FAULT_CALIBRATION,
                               false, false);
             } else {
-                /* 弯道/丢线时降低平移速度，出弯平滑恢复，减少回正过冲。 */
+                /* 深弯后保持半速一小段时间，避免刚抓线就重新加速造成回正摆动。 */
+                int32_t abs_position = (line.position < 0) ?
+                                       -line.position : line.position;
+                if (line.line_detected &&
+                    abs_position >= LINE_SPEED_HALF_POSITION) {
+                    g_corner_recovery_ticks = LINE_CORNER_RECOVERY_TICKS;
+                }
                 int32_t target_base = tracking_base_target(
                     g_requested_base_rpm,
                     line.line_detected,
                     line.position);
+                if (g_corner_recovery_ticks > 0U) {
+                    int32_t half_base = g_requested_base_rpm / 2;
+                    target_base = (half_base < 1) ? 1 : half_base;
+                    g_corner_recovery_ticks--;
+                }
                 g_state.base_rpm = approach_base(g_state.base_rpm,
                                                   target_base);
                 g_state.output_valid = true;
