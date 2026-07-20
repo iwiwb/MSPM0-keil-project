@@ -14,6 +14,7 @@ typedef struct {
     pid_pos_t steering_pid;       /**< 转向位置式 PID 实例 */
     int32_t base_rpm;             /**< 本次启动基础速度，用于动态计算 turn 限幅 */
     int32_t deadband;             /**< 位置死区，|pos|<死区时 turn=0，抑制直线小摆动 */
+    int32_t last_turn;            /**< 上周期有效 turn，丢线时复用以延续进弯动作 */
     int32_t last_position;        /**< 上一周期黑线位置，用于丢线方向搜索 */
     int8_t search_direction;      /**< 丢线搜索方向：+1/-1 */
     uint16_t lost_ticks;          /**< 连续丢线 10ms 周期计数 */

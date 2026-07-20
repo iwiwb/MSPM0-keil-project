@@ -44,6 +44,7 @@ void line_tracking_control_reset(line_tracking_control_t *ctx)
         return;
     }
     ctx->last_position = 0;
+    ctx->last_turn = 0;
     ctx->search_direction = 0;
     ctx->lost_ticks = 0U;
     ctx->line_ever_detected = false;
@@ -144,18 +145,17 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
             out->turn_rpm = 0;
             pid_pos_reset(&ctx->steering_pid);
         }
+        ctx->last_turn = out->turn_rpm;   /* 保存供丢线时复用 */
         return;
     }
 
     ctx->lost_ticks++;
     out->position = ctx->last_position;
     out->steering_error = -ctx->last_position;
-    /* 丢线时沿最后检测到的位置方向继续转向，而非固定±12。
-     * 直角弯进弯瞬间丢线，黑线实际在前方延续方向，沿用进弯转向
-     * 能让车继续转过弯头；固定方向搜索可能反向冲出。
-     * 用 PID 按 last_position 算 turn，力度随偏离增大，比固定值强。 */
-    out->turn_rpm = pid_pos_compute_error(&ctx->steering_pid,
-                                          out->steering_error);
+    /* 丢线时复用上一周期 turn，延续进弯动作。
+     * 直角弯丢线时 last_position 的左右语义失效(黑线在前方)，
+     * 按 position 算 turn 可能反向；复用上周期 turn 方向一定正确。 */
+    out->turn_rpm = ctx->last_turn;
     pid_pos_reset(&ctx->steering_pid);
 
     if (ctx->lost_ticks > LINE_LOST_SEARCH_TICKS ||
