@@ -18,7 +18,8 @@ typedef struct {
     int32_t base_rpm;             /**< 本次启动基础速度，用于动态计算 turn 限幅 */
     int32_t turn_limit_override_rpm; /**< >0=固定限幅，0=按 base 动态计算 */
     int32_t deadband;             /**< 位置死区，|pos|<死区时 turn=0，抑制直线小摆动 */
-    int32_t turn_slew_rpm;        /**< turn 每10ms最大变化量，0=关闭限制 */
+    int32_t turn_slew_up_rpm;    /**< turn 幅值增大时每10ms最大变化量 */
+    int32_t turn_slew_down_rpm;  /**< turn 减小/反向时每10ms最大变化量 */
     int32_t last_turn;            /**< 上周期有效 turn，丢线时复用以延续进弯动作 */
     int32_t last_position;        /**< 上一周期黑线位置，用于丢线方向搜索 */
     int8_t search_direction;      /**< 丢线搜索方向：+1/-1 */
@@ -84,11 +85,13 @@ void line_tracking_control_set_deadband(line_tracking_control_t *ctx,
                                         int32_t deadband);
 
 /**
- * @brief 设置 turn 输出变化率限制。
- * @param slew_rpm 每个 10ms 周期允许的最大变化量；0=关闭。
+ * @brief 设置 turn 输出的非对称变化率限制。
+ * @param rise_rpm  turn 幅值增大时每10ms最大变化量；0=关闭该限制
+ * @param fall_rpm  turn 减小/反向时每10ms最大变化量；0=关闭该限制
  */
 void line_tracking_control_set_turn_slew(line_tracking_control_t *ctx,
-                                         int32_t slew_rpm);
+                                         int32_t rise_rpm,
+                                         int32_t fall_rpm);
 
 /**
  * @brief 用一帧灰度数据更新转向 PID，输出差速修正 turn_rpm。

@@ -17,7 +17,8 @@
 #define LINE_PID_KI_MILLI             0
 #define LINE_PID_KD_MILLI             10
 #define LINE_DEADBAND_DEFAULT         600
-#define LINE_TURN_SLEW_DEFAULT_RPM    8
+#define LINE_TURN_SLEW_UP_DEFAULT     12
+#define LINE_TURN_SLEW_DOWN_DEFAULT   4
 #define LINE_TURN_LIMIT_DEFAULT_RPM   25   /* init 默认，set_base_rpm 后动态更新 */
 #define LINE_STRENGTH_MIN             800U
 #define LINE_LOST_SEARCH_TICKS        500U
@@ -37,7 +38,8 @@ void line_tracking_control_init(line_tracking_control_t *ctx)
     ctx->kp_low_milli = LINE_PID_KP_LOW_MILLI;
     ctx->kp_switch_threshold = LINE_PID_KP_SWITCH_THRESHOLD;
     ctx->deadband = LINE_DEADBAND_DEFAULT;
-    ctx->turn_slew_rpm = LINE_TURN_SLEW_DEFAULT_RPM;
+    ctx->turn_slew_up_rpm = LINE_TURN_SLEW_UP_DEFAULT;
+    ctx->turn_slew_down_rpm = LINE_TURN_SLEW_DOWN_DEFAULT;
     ctx->base_rpm = 0;
     pid_pos_init(&ctx->steering_pid,
                  ctx->kp_high_milli,
@@ -124,26 +126,37 @@ void line_tracking_control_set_deadband(line_tracking_control_t *ctx,
 }
 
 void line_tracking_control_set_turn_slew(line_tracking_control_t *ctx,
-                                         int32_t slew_rpm)
+                                         int32_t rise_rpm,
+                                         int32_t fall_rpm)
 {
     if (ctx == NULL) {
         return;
     }
-    ctx->turn_slew_rpm = (slew_rpm < 0) ? 0 : slew_rpm;
+    ctx->turn_slew_up_rpm = (rise_rpm < 0) ? 0 : rise_rpm;
+    ctx->turn_slew_down_rpm = (fall_rpm < 0) ? 0 : fall_rpm;
 }
 
 static int32_t apply_turn_slew(line_tracking_control_t *ctx,
                                int32_t requested)
 {
-    if (ctx->turn_slew_rpm <= 0) {
+    int32_t current = ctx->last_turn;
+    int32_t current_abs = (current < 0) ? -current : current;
+    int32_t requested_abs = (requested < 0) ? -requested : requested;
+    bool same_direction = (current == 0 || requested == 0 ||
+                           ((current < 0) == (requested < 0)));
+    bool magnitude_increasing = same_direction &&
+                                 requested_abs > current_abs;
+    int32_t slew = magnitude_increasing ? ctx->turn_slew_up_rpm :
+                                          ctx->turn_slew_down_rpm;
+    if (slew <= 0) {
         return requested;
     }
-    int32_t delta = requested - ctx->last_turn;
-    if (delta > ctx->turn_slew_rpm) {
-        return ctx->last_turn + ctx->turn_slew_rpm;
+    int32_t delta = requested - current;
+    if (delta > slew) {
+        return current + slew;
     }
-    if (delta < -ctx->turn_slew_rpm) {
-        return ctx->last_turn - ctx->turn_slew_rpm;
+    if (delta < -slew) {
+        return current - slew;
     }
     return requested;
 }

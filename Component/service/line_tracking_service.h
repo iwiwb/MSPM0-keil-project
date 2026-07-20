@@ -103,8 +103,9 @@ void line_tracking_service_set_turn_limit(int32_t limit_rpm);
 void line_tracking_service_set_deadband(int32_t deadband);
 
 /**
- * @brief  在线设置 turn 变化率限制（调试用）。
+ * @brief  在线设置 turn 非对称变化率限制（调试用）。
  */
-void line_tracking_service_set_turn_slew(int32_t slew_rpm);
+void line_tracking_service_set_turn_slew(int32_t rise_rpm,
+                                         int32_t fall_rpm);
 
 #endif /* LINE_TRACKING_SERVICE_H */

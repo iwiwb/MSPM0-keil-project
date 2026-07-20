@@ -342,7 +342,9 @@ void line_tracking_service_set_deadband(int32_t deadband)
     line_tracking_control_set_deadband(&g_line_control, deadband);
 }
 
-void line_tracking_service_set_turn_slew(int32_t slew_rpm)
+void line_tracking_service_set_turn_slew(int32_t rise_rpm,
+                                         int32_t fall_rpm)
 {
-    line_tracking_control_set_turn_slew(&g_line_control, slew_rpm);
+    line_tracking_control_set_turn_slew(&g_line_control,
+                                        rise_rpm, fall_rpm);
 }
