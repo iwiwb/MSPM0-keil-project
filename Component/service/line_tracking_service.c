@@ -272,3 +272,14 @@ bool line_tracking_service_is_active_snapshot(void)
     line_tracking_service_state_t state;
     return line_tracking_service_get_state(&state) && state.active;
 }
+
+void line_tracking_service_set_pid(int32_t kp_milli, int32_t ki_milli,
+                                   int32_t kd_milli)
+{
+    line_tracking_control_set_gain(&g_line_control, kp_milli, ki_milli, kd_milli);
+}
+
+void line_tracking_service_set_turn_limit(int32_t limit_rpm)
+{
+    line_tracking_control_set_turn_limit(&g_line_control, limit_rpm);
+}

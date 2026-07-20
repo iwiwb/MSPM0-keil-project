@@ -63,6 +63,26 @@ void line_tracking_control_set_base_rpm(line_tracking_control_t *ctx,
     pid_pos_set_output_limit(&ctx->steering_pid, -limit, limit);
 }
 
+void line_tracking_control_set_gain(line_tracking_control_t *ctx,
+                                    int32_t kp_milli,
+                                    int32_t ki_milli,
+                                    int32_t kd_milli)
+{
+    if (ctx == NULL) {
+        return;
+    }
+    pid_pos_set_gain(&ctx->steering_pid, kp_milli, ki_milli, kd_milli);
+}
+
+void line_tracking_control_set_turn_limit(line_tracking_control_t *ctx,
+                                          int32_t limit_rpm)
+{
+    if (ctx == NULL || limit_rpm <= 0) {
+        return;
+    }
+    pid_pos_set_output_limit(&ctx->steering_pid, -limit_rpm, limit_rpm);
+}
+
 void line_tracking_control_update(line_tracking_control_t *ctx,
                                   const gray_sensor_data_t *sensor,
                                   line_tracking_output_t *out)

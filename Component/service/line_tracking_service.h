@@ -80,4 +80,15 @@ bool line_tracking_service_get_state(line_tracking_service_state_t *out);
  */
 bool line_tracking_service_is_active_snapshot(void);
 
+/**
+ * @brief  在线调整循迹 PID 系数（调试用，不重启循迹）。
+ */
+void line_tracking_service_set_pid(int32_t kp_milli, int32_t ki_milli,
+                                   int32_t kd_milli);
+
+/**
+ * @brief  在线设置转向输出限幅绝对值（调试用，覆盖动态限幅）。
+ */
+void line_tracking_service_set_turn_limit(int32_t limit_rpm);
+
 #endif /* LINE_TRACKING_SERVICE_H */

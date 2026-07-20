@@ -45,6 +45,22 @@ void line_tracking_control_set_base_rpm(line_tracking_control_t *ctx,
                                         int32_t base_rpm);
 
 /**
+ * @brief 在线调整循迹 PID 系数（不复位内部状态）。
+ * @param kp_milli/ki_milli/kd_milli  系数 ×1000
+ */
+void line_tracking_control_set_gain(line_tracking_control_t *ctx,
+                                    int32_t kp_milli,
+                                    int32_t ki_milli,
+                                    int32_t kd_milli);
+
+/**
+ * @brief 在线设置转向输出限幅（绝对值，覆盖动态限幅）。
+ * @param limit_rpm  限幅绝对值，会同时设到 ±limit。
+ */
+void line_tracking_control_set_turn_limit(line_tracking_control_t *ctx,
+                                          int32_t limit_rpm);
+
+/**
  * @brief 用一帧灰度数据更新转向 PID，输出差速修正 turn_rpm。
  * @param ctx     控制器状态
  * @param sensor  本帧归一化灰度数据
