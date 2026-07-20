@@ -45,8 +45,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  模块参数与状态
@@ -73,11 +71,6 @@ static TaskHandle_t g_speed_loop_task_handle = NULL;/* SPD_LOOP：由 TRACK 通�
 /* g_distance_preset_index 会被按键任务写、状态 getter 读，用临界区保护。 */
 static volatile uint8_t g_distance_preset_index = 0U;
 static volatile uint32_t g_control_overruns = 0U;
-
-/* ── 调参专用状态（调试分支临时） ── */
-static volatile int32_t g_tune_base_rpm = TRACKING_DEFAULT_BASE_RPM; /* BASE 命令设 */
-static volatile int32_t g_tune_distance = 50000;                    /* DIST 命令设 */
-static volatile bool g_runaway = false;    /* PB21 跑飞标记，CLR 清除 */
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  对外控制 API：转发到 service 层。
@@ -199,11 +192,10 @@ static void led_task(void *pvParameters)
 }
 
 /**
- * @brief  按键任务（优先级 2）：10ms 轮询。
+ * @brief  按键任务（优先级 2）：10ms 轮询 PB21 启动/停止与 PA18 距离选择。
  *
- * 调试分支：PB21 = 跑飞信号，按下立即 ESTOP 锁存 + 循迹 abort + 标记
- * g_runaway，遥测输出 runaway=1，脚本据此判定参数不可靠。
- * PA18 仍循环选择距离档位（供 OLED 显示）。启动循迹改用串口 START。
+ * 复位后 PA18 循环切换距离档位；PB21 启动所选距离循迹，行驶中再次
+ * 按下则中止。按键逻辑仅用于台架测试，后续可整体删除。
  */
 static void key_task(void *pvParameters)
 {
@@ -225,14 +217,16 @@ static void key_task(void *pvParameters)
                 (uint8_t)((g_distance_preset_index + 1U) % TRACKING_PRESET_COUNT);
         }
 
-        /* PB21：跑飞信号——立即锁存 ESTOP + 中止循迹 + 标记参数不可靠。 */
+        /* PB21：未循迹时启动，循迹中时中止。 */
         if (user_pressed) {
-            g_runaway = true;
-            speed_service_emergency_stop();
             if (line_tracking_service_is_active_snapshot()) {
-                (void)line_tracking_service_abort();
+                (void)app_tasks_abort_line_tracking();
+            } else {
+                int32_t target =
+                    g_tracking_distance_presets[g_distance_preset_index];
+                (void)app_tasks_start_line_tracking(target,
+                                                    TRACKING_DEFAULT_BASE_RPM);
             }
-            uart0_sendStr("RUNAWAY PB21 pressed\r\n");
         }
 
         vTaskDelay(pdMS_TO_TICKS(10));
@@ -454,18 +448,17 @@ static void debug_task(void *pvParameters)
     (void)pvParameters;
     app_line_tracking_status_t status;
     app_wheel_speed_t wheel;
-    char buffer[320];
+    char buffer[224];
     uint32_t sequence = 0U;
 
     for (;;) {
         if (app_tasks_get_line_tracking_status(&status) &&
             app_tasks_get_wheel_speed(&wheel)) {
             snprintf(buffer, sizeof(buffer),
-                     "TEL seq=%lu t=%lu estop=%u runaway=%u en=%u valid=%u line=%u mask=%u str=%lu peak=%u strong=%u pos=%ld err=%ld base=%ld req=%ld blend=%u turn=%ld l=%ld r=%ld lm=%ld rm=%ld travel=%ld remain=%ld fault=%u ov=%lu\r\n",
+                     "TEL seq=%lu t=%lu estop=%u en=%u valid=%u line=%u mask=%u str=%lu peak=%u strong=%u pos=%ld err=%ld base=%ld blend=%u turn=%ld l=%ld r=%ld lm=%ld rm=%ld travel=%ld remain=%ld fault=%u ov=%lu\r\n",
                      (unsigned long)sequence++,
                      (unsigned long)xTaskGetTickCount(),
                      speed_service_is_emergency_stopped() ? 1U : 0U,
-                     g_runaway ? 1U : 0U,
                      status.active ? 1U : 0U,
                      status.output_valid ? 1U : 0U,
                      status.line_detected ? 1U : 0U,
@@ -476,7 +469,6 @@ static void debug_task(void *pvParameters)
                      (long)status.line_position,
                      (long)status.steering_error,
                      (long)status.base_rpm,
-                     (long)status.requested_turn_rpm,
                      status.reacquire_blending ? 1U : 0U,
                      (long)status.turn_rpm,
                      (long)wheel.left_target_rpm,
@@ -493,127 +485,6 @@ static void debug_task(void *pvParameters)
     }
 }
 #endif
-
-/* ── 调试分支临时：串口命令解析任务 ── */
-#define CMD_BUF_LEN 64
-
-/** 输出帮助。 */
-static void cmd_help(void)
-{
-    uart0_sendStr(
-        "PIDL <kp> <ki> <kd>  set high-error PID (milli)\r\n"
-        "KPL <kp> <threshold>  set low-error Kp/threshold\r\n"
-        "OUTL <rpm>           turn limit; 0=dynamic\r\n"
-        "DBL <pos>            set position deadband\r\n"
-        "POSF <pos>           set position LPF cutoff; 0=off\r\n"
-        "TSL <up> <down>      turn slew per 10ms\r\n"
-        "BASE <rpm>           set base speed\r\n"
-        "DIST <counts>        set target distance\r\n"
-        "START                start tracking(BASE+DIST)\r\n"
-        "STOP                 stop tracking\r\n"
-        "CLR                  clear ESTOP+runaway\r\n"
-        "ESTOP                emergency stop\r\n"
-        "HELP                 this help\r\n");
-}
-
-/** 解析并执行一行命令。 */
-static void cmd_execute(char *line)
-{
-    char *cmd = strtok(line, " \t\r\n");
-    if (cmd == NULL) {
-        return;
-    }
-    char *a1 = strtok(NULL, " \t\r\n");
-    char *a2 = strtok(NULL, " \t\r\n");
-    char *a3 = strtok(NULL, " \t\r\n");
-
-    if (strcmp(cmd, "HELP") == 0 || strcmp(cmd, "?") == 0) {
-        cmd_help();
-    } else if (strcmp(cmd, "PIDL") == 0 && a1 && a2 && a3) {
-        line_tracking_service_set_pid(atoi(a1), atoi(a2), atoi(a3));
-        uart0_sendStr("OK PIDL\r\n");
-    } else if (strcmp(cmd, "KPL") == 0 && a1 && a2) {
-        line_tracking_service_set_low_gain(atoi(a1), atoi(a2));
-        uart0_sendStr("OK KPL\r\n");
-    } else if (strcmp(cmd, "OUTL") == 0 && a1) {
-        line_tracking_service_set_turn_limit(atoi(a1));
-        uart0_sendStr("OK OUTL\r\n");
-    } else if (strcmp(cmd, "DBL") == 0 && a1) {
-        line_tracking_service_set_deadband(atoi(a1));
-        uart0_sendStr("OK DBL\r\n");
-    } else if (strcmp(cmd, "POSF") == 0 && a1) {
-        line_tracking_service_set_position_filter(atoi(a1));
-        uart0_sendStr("OK POSF\r\n");
-    } else if (strcmp(cmd, "TSL") == 0 && a1) {
-        int32_t rise = atoi(a1);
-        int32_t fall = a2 ? atoi(a2) : rise;
-        line_tracking_service_set_turn_slew(rise, fall);
-        uart0_sendStr("OK TSL\r\n");
-    } else if (strcmp(cmd, "BASE") == 0 && a1) {
-        g_tune_base_rpm = atoi(a1);
-        uart0_sendStr("OK BASE\r\n");
-    } else if (strcmp(cmd, "DIST") == 0 && a1) {
-        g_tune_distance = atoi(a1);
-        uart0_sendStr("OK DIST\r\n");
-    } else if (strcmp(cmd, "START") == 0) {
-        g_runaway = false;
-        int32_t base = g_tune_base_rpm;
-        int32_t dist = g_tune_distance;
-        if (app_tasks_start_line_tracking(dist, base)) {
-            uart0_sendStr("OK START\r\n");
-        } else {
-            uart0_sendStr("FAIL START\r\n");
-        }
-    } else if (strcmp(cmd, "STOP") == 0) {
-        (void)app_tasks_abort_line_tracking();
-        uart0_sendStr("OK STOP\r\n");
-    } else if (strcmp(cmd, "CLR") == 0) {
-        g_runaway = false;
-        speed_service_clear_emergency_stop();
-        uart0_sendStr("OK CLR\r\n");
-    } else if (strcmp(cmd, "ESTOP") == 0) {
-        speed_service_emergency_stop();
-        (void)app_tasks_abort_line_tracking();
-        uart0_sendStr("OK ESTOP\r\n");
-    } else {
-        uart0_sendStr("ERR unknown cmd\r\n");
-    }
-}
-
-/**
- * @brief 串口命令解析任务：逐字节拼行，遇到 \r/\n 执行。
- * @note  调试分支临时，生产版删除。
- */
-static void cmd_task(void *pvParameters)
-{
-    (void)pvParameters;
-    char buf[CMD_BUF_LEN];
-    int len = 0;
-
-    uart0_sendStr("LINE PID TUNE READY (HELP for commands)\r\n");
-
-    for (;;) {
-        uint8_t b;
-        if (!uart0_getchar(&b, portMAX_DELAY)) {
-            continue;
-        }
-        /* 回显 */
-        char echo[2] = {(char)b, 0};
-        uart0_sendStr(echo);
-        if (b == '\r' || b == '\n') {
-            if (len > 0) {
-                buf[len] = 0;
-                cmd_execute(buf);
-                len = 0;
-            }
-            continue;
-        }
-        if (len < CMD_BUF_LEN - 1) {
-            buf[len++] = (char)b;
-        }
-    }
-}
-
 
 /* ═══════════════════════════════════════════════════════════════════════════
  *  任务创建与启动
@@ -644,9 +515,6 @@ void app_tasks_start(void)
         create_ok = pdFAIL;
     }
     if (xTaskCreate(key_task, "KEY", 192, NULL, 2, NULL) != pdPASS) {
-        create_ok = pdFAIL;
-    }
-    if (xTaskCreate(cmd_task, "CMD", 384, NULL, 1, NULL) != pdPASS) {
         create_ok = pdFAIL;
     }
     if (xTaskCreate(oled_task, "OLED", 512, NULL, 1, NULL) != pdPASS) {

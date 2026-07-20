@@ -67,55 +67,6 @@ void line_tracking_control_set_base_rpm(line_tracking_control_t *ctx,
                                         int32_t base_rpm);
 
 /**
- * @brief 在线调整循迹 PID 系数（不复位内部状态）。
- * @param kp_milli/ki_milli/kd_milli  系数 ×1000
- */
-void line_tracking_control_set_gain(line_tracking_control_t *ctx,
-                                    int32_t kp_milli,
-                                    int32_t ki_milli,
-                                    int32_t kd_milli);
-
-/**
- * @brief 设置小偏差 Kp 与高低增益切换阈值。
- * @param kp_low_milli 小偏差 Kp ×1000
- * @param threshold    进入高 Kp 的位置误差阈值，0=关闭分段增益
- * @note 退出阈值比进入阈值低 500，避免出弯时反复切换。
- */
-void line_tracking_control_set_low_gain(line_tracking_control_t *ctx,
-                                        int32_t kp_low_milli,
-                                        int32_t threshold);
-
-/**
- * @brief 在线设置转向输出限幅（绝对值，覆盖动态限幅）。
- * @param limit_rpm  >0 固定限幅；0 恢复 base×1.5 动态限幅。
- */
-void line_tracking_control_set_turn_limit(line_tracking_control_t *ctx,
-                                          int32_t limit_rpm);
-
-/**
- * @brief 设置位置死区（调试用）。
- * @param deadband  |pos| 小于此值时 turn=0，抑制直线小摆动。0=关闭。
- */
-void line_tracking_control_set_deadband(line_tracking_control_t *ctx,
-                                        int32_t deadband);
-
-/**
- * @brief 设置位置低通滤波截止偏差。
- * @param cutoff 小于此绝对偏差时滤波；0=关闭。
- */
-void line_tracking_control_set_position_filter(line_tracking_control_t *ctx,
-                                               int32_t cutoff);
-
-/**
- * @brief 设置 turn 输出的非对称变化率限制。
- * @param rise_rpm  turn 幅值增大时每10ms最大变化量；0=关闭该限制
- * @param fall_rpm  turn 减小/反向时每10ms最大变化量；0=关闭该限制
- */
-void line_tracking_control_set_turn_slew(line_tracking_control_t *ctx,
-                                         int32_t rise_rpm,
-                                         int32_t fall_rpm);
-
-/**
  * @brief 用一帧灰度数据更新转向 PID，输出差速修正 turn_rpm。
  * @param ctx     控制器状态
  * @param sensor  本帧归一化灰度数据

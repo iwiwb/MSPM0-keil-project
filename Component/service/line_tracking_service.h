@@ -84,37 +84,4 @@ bool line_tracking_service_get_state(line_tracking_service_state_t *out);
  */
 bool line_tracking_service_is_active_snapshot(void);
 
-/**
- * @brief  在线调整大偏差循迹 PID 系数（调试用，不重启循迹）。
- */
-void line_tracking_service_set_pid(int32_t kp_milli, int32_t ki_milli,
-                                   int32_t kd_milli);
-
-/**
- * @brief  在线设置小偏差 Kp 与高低增益切换阈值（调试用）。
- */
-void line_tracking_service_set_low_gain(int32_t kp_low_milli,
-                                        int32_t threshold);
-
-/**
- * @brief  在线设置转向输出限幅（调试用）；0 恢复 base 动态限幅。
- */
-void line_tracking_service_set_turn_limit(int32_t limit_rpm);
-
-/**
- * @brief  在线设置位置死区（调试用，抑制直线小摆动）。
- */
-void line_tracking_service_set_deadband(int32_t deadband);
-
-/**
- * @brief  在线设置位置低通滤波截止偏差（调试用）。
- */
-void line_tracking_service_set_position_filter(int32_t cutoff);
-
-/**
- * @brief  在线设置 turn 非对称变化率限制（调试用）。
- */
-void line_tracking_service_set_turn_slew(int32_t rise_rpm,
-                                         int32_t fall_rpm);
-
 #endif /* LINE_TRACKING_SERVICE_H */

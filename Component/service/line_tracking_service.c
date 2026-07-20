@@ -378,38 +378,3 @@ bool line_tracking_service_is_active_snapshot(void)
     line_tracking_service_state_t state;
     return line_tracking_service_get_state(&state) && state.active;
 }
-
-void line_tracking_service_set_pid(int32_t kp_milli, int32_t ki_milli,
-                                   int32_t kd_milli)
-{
-    line_tracking_control_set_gain(&g_line_control, kp_milli, ki_milli, kd_milli);
-}
-
-void line_tracking_service_set_low_gain(int32_t kp_low_milli,
-                                        int32_t threshold)
-{
-    line_tracking_control_set_low_gain(&g_line_control,
-                                       kp_low_milli, threshold);
-}
-
-void line_tracking_service_set_turn_limit(int32_t limit_rpm)
-{
-    line_tracking_control_set_turn_limit(&g_line_control, limit_rpm);
-}
-
-void line_tracking_service_set_deadband(int32_t deadband)
-{
-    line_tracking_control_set_deadband(&g_line_control, deadband);
-}
-
-void line_tracking_service_set_position_filter(int32_t cutoff)
-{
-    line_tracking_control_set_position_filter(&g_line_control, cutoff);
-}
-
-void line_tracking_service_set_turn_slew(int32_t rise_rpm,
-                                         int32_t fall_rpm)
-{
-    line_tracking_control_set_turn_slew(&g_line_control,
-                                        rise_rpm, fall_rpm);
-}
