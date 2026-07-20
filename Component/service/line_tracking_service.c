@@ -190,6 +190,8 @@ void line_tracking_service_step_10ms(void)
                 LINE_TRACKING_BRAKE_MARGIN_COUNTS,
                 average_count(&speed));
             line_tracking_control_reset(&g_line_control);
+            line_tracking_control_set_base_rpm(&g_line_control,
+                                                command.base_rpm);
             g_last_average_count = average_count(&speed);
             g_no_progress_ticks = 0U;
             g_run_ticks = 0U;

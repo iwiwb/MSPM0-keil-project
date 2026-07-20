@@ -12,6 +12,7 @@
 
 typedef struct {
     pid_pos_t steering_pid;       /**< 转向位置式 PID 实例 */
+    int32_t base_rpm;             /**< 本次启动基础速度，用于动态计算 turn 限幅 */
     int32_t last_position;        /**< 上一周期黑线位置，用于丢线方向搜索 */
     int8_t search_direction;      /**< 丢线搜索方向：+1/-1 */
     uint16_t lost_ticks;          /**< 连续丢线 10ms 周期计数 */
@@ -32,8 +33,16 @@ typedef struct {
 /** 初始化控制器：装入默认 PID 参数并清零运行时状态。 */
 void line_tracking_control_init(line_tracking_control_t *ctx);
 
-/** 复位运行时状态（丢线计数、搜索方向、PID 积分项），保留 PID 参数。 */
+/** 复位运行时状态（丢线计数、搜索方向、PID 积分项），保留 PID 参数与 base_rpm。 */
 void line_tracking_control_reset(line_tracking_control_t *ctx);
+
+/**
+ * @brief 设置本次启动基础速度，据此动态计算转向限幅。
+ * @note  turn_limit = base_rpm × 1.5，内轮可反转 base/2 实现急转。
+ *        base 提高时转向能力自动跟上，无需写死限幅。须在 reset 后调用。
+ */
+void line_tracking_control_set_base_rpm(line_tracking_control_t *ctx,
+                                        int32_t base_rpm);
 
 /**
  * @brief 用一帧灰度数据更新转向 PID，输出差速修正 turn_rpm。

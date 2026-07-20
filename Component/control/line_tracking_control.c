@@ -11,10 +11,10 @@
 #include <string.h>
 
 /* 初始参数仅用于低速落地验证，后续在安全调试分支中实测整定。 */
-#define LINE_PID_KP_MILLI             3
+#define LINE_PID_KP_MILLI             6
 #define LINE_PID_KI_MILLI             0
-#define LINE_PID_KD_MILLI             8
-#define LINE_TURN_LIMIT_RPM           25
+#define LINE_PID_KD_MILLI             12
+#define LINE_TURN_LIMIT_DEFAULT_RPM   25   /* init 默认，set_base_rpm 后动态更新 */
 #define LINE_STRENGTH_MIN             800U
 #define LINE_LOST_SEARCH_TICKS        500U
 #define LINE_LOST_SEARCH_TURN_RPM     12
@@ -29,12 +29,13 @@ void line_tracking_control_init(line_tracking_control_t *ctx)
         return;
     }
     memset(ctx, 0, sizeof(*ctx));
+    ctx->base_rpm = 0;
     pid_pos_init(&ctx->steering_pid,
                  LINE_PID_KP_MILLI,
                  LINE_PID_KI_MILLI,
                  LINE_PID_KD_MILLI,
-                 -LINE_TURN_LIMIT_RPM,
-                 LINE_TURN_LIMIT_RPM);
+                 -LINE_TURN_LIMIT_DEFAULT_RPM,
+                 LINE_TURN_LIMIT_DEFAULT_RPM);
 }
 
 void line_tracking_control_reset(line_tracking_control_t *ctx)
@@ -47,6 +48,19 @@ void line_tracking_control_reset(line_tracking_control_t *ctx)
     ctx->lost_ticks = 0U;
     ctx->line_ever_detected = false;
     pid_pos_reset(&ctx->steering_pid);
+}
+
+void line_tracking_control_set_base_rpm(line_tracking_control_t *ctx,
+                                        int32_t base_rpm)
+{
+    if (ctx == NULL || base_rpm <= 0) {
+        return;
+    }
+    ctx->base_rpm = base_rpm;
+    /* turn_limit = base × 1.5，内轮可反转 base/2 实现急转。
+     * base 提高时限幅自动放大，不写死。 */
+    int32_t limit = (base_rpm * 3) / 2;
+    pid_pos_set_output_limit(&ctx->steering_pid, -limit, limit);
 }
 
 void line_tracking_control_update(line_tracking_control_t *ctx,
