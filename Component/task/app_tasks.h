@@ -64,7 +64,6 @@ typedef struct {
     bool output_valid;                /**< true=本周期 base/turn 可供胶水层合成 */
     bool line_detected;               /**< true=本周期检测到黑线 */
     line_tracking_fault_t fault;      /**< 当前故障码 */
-    int32_t selected_distance_counts; /**< PA18 当前选择的距离档位（计数） */
     uint32_t control_overruns;        /**< 10ms 节拍通知积压累计次数 */
 } app_line_tracking_status_t;
 
@@ -97,12 +96,11 @@ bool app_tasks_start_line_tracking(int32_t target_counts, int32_t base_rpm);
 /**
  * @brief  请求中止当前循迹。
  * @return true=已投递 ABORT 命令；service 在下一个 10ms 周期消费。
- * @note   仅在循迹模式有效；其它模式调用返回 false。
  */
 bool app_tasks_abort_line_tracking(void);
 
 /**
- * @brief  获取循迹状态快照（含 PA18 距离档位与节拍超期计数）。
+ * @brief  获取循迹状态快照（含节拍超期计数）。
  * @param  out  输出缓冲区（非空）
  * @return true=成功获取
  */

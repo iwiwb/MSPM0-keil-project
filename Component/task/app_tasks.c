@@ -160,8 +160,6 @@ bool app_tasks_get_line_tracking_status(app_line_tracking_status_t *out)
     out->fault = state.fault;
 
     taskENTER_CRITICAL();
-    out->selected_distance_counts =
-        g_tracking_distance_presets[g_distance_preset_index];
     out->control_overruns = g_control_overruns;
     taskEXIT_CRITICAL();
     return true;
@@ -372,7 +370,7 @@ static void oled_task(void *pvParameters)
         } else {
             bool wheel_ok = app_tasks_get_wheel_speed(&wheel);
             OLED_vsprint(0, 0, 16, "D:%ld R:%ld",
-                         (long)status.selected_distance_counts,
+                         (long)status.target_counts,
                          (long)status.remaining_counts);
             OLED_vsprint(0, 16, 16, "E:%ld T:%ld",
                          (long)status.line_position,
