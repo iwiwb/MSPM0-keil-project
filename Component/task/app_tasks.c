@@ -52,8 +52,15 @@
  *  模块参数与状态
  * ═══════════════════════════════════════════════════════════════════════════ */
 
-/* 遥测开关属于任务调试选项；循迹速度与控制参数统一放在config头。 */
-#define TRACKING_DEBUG_PRINT_ENABLE       1   /**< 1=每100ms输出UART遥测 */
+/* 遥测开关与PB21默认速度只服务于按键实车测试，不属于control参数。 */
+#define TRACKING_DEBUG_PRINT_ENABLE       0   /**< 1=每100ms输出UART遥测 */
+#define TRACKING_TEST_BASE_RPM           80   /**< PB21测试直线基础速度 */
+
+/* 测试速度定义在task，但仍必须服从service公开START接口的安全上限。 */
+#if TRACKING_TEST_BASE_RPM < 1 || \
+    TRACKING_TEST_BASE_RPM > LINE_TRACKING_MAX_BASE_RPM
+#error "TRACKING_TEST_BASE_RPM must be within line tracking base range"
+#endif
 
 /*
  * PA18 可选择的定距档位（编码器累计计数平均值，非毫米/厘米）。
@@ -236,7 +243,7 @@ static void key_task(void *pvParameters)
                 int32_t target =
                     g_tracking_distance_presets[g_distance_preset_index];
                 (void)app_tasks_start_line_tracking(
-                    target, LINE_TRACKING_DEFAULT_BASE_RPM);
+                    target, TRACKING_TEST_BASE_RPM);
             }
         }
 

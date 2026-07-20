@@ -3,9 +3,9 @@
  * @brief 灰度循迹唯一参数配置入口。
  *
  * @details
- * 调整循迹速度、转向、丢线重捕或弯道策略时只修改本文件。
- * control负责使用控制参数，service只读取应用入口与安全边界参数；
- * 两层的实现文件中不再散落可调宏。
+ * 调整循迹控制、丢线重捕、弯道策略或安全边界时只修改本文件。
+ * PB21按键测试使用的默认基础速度属于task测试选项，单独放在app_tasks.c；
+ * control与service实现文件中不再散落可调宏。
  */
 #ifndef LINE_TRACKING_CONFIG_H
 #define LINE_TRACKING_CONFIG_H
@@ -14,10 +14,8 @@
 /* 应用入口与安全边界                                                        */
 /* ========================================================================== */
 
-/* PB21默认直线速度；提高前应同时验证弯速上限、丢线turn和制动距离。 */
-#define LINE_TRACKING_DEFAULT_BASE_RPM              150
 /* service公开START接口允许的硬上限，防止错误参数直接产生危险目标。 */
-#define LINE_TRACKING_MAX_BASE_RPM                  150
+#define LINE_TRACKING_MAX_BASE_RPM                  200
 /* 定距提前制动量，单位为左右编码器累计计数的平均值，不是毫米。 */
 #define LINE_TRACKING_BRAKE_MARGIN_COUNTS           300
 /* 安全超时均以10ms控制周期计数；触发后由service执行故障停车。 */
@@ -30,7 +28,7 @@
 /* ========================================================================== */
 
 /*
- * 增益存储值=实际值×1000；6/0/12对应0.006/0/0.012。
+ * 增益存储值=实际值×1000；6/0/15对应0.006/0/0.015。
  * Kp提高会更快纠偏但更易摆动，Kd提高会抑制变化但过大会放大采样跳变。
  * SWITCH=0表示不做高低Kp切换，始终使用KP_HIGH；恢复分支保留供实验。
  */
@@ -39,7 +37,7 @@
 #define LINE_TRACKING_PID_KP_SWITCH_THRESHOLD          0
 #define LINE_TRACKING_PID_KP_RELEASE_THRESHOLD         0
 #define LINE_TRACKING_PID_KI_MILLI                     0
-#define LINE_TRACKING_PID_KD_MILLI                    12
+#define LINE_TRACKING_PID_KD_MILLI                    15
 
 /* 八路从左到右的空间权重；位置结果约为±7×POSITION_SCALE。 */
 #define LINE_TRACKING_POSITION_WEIGHTS  {-7, -5, -3, -1, 1, 3, 5, 7}
@@ -51,7 +49,7 @@
 #define LINE_TRACKING_TURN_SLEW_UP_RPM                 0  /* 0=turn增大不限速 */
 #define LINE_TRACKING_TURN_SLEW_DOWN_RPM               0  /* 0=turn回零/反向不限速 */
 
-/* turn限幅=启动基础速度×3/2；150RPM时允许±225RPM差速请求。 */
+/* turn限幅=启动基础速度×3/2；例如150RPM时允许±225RPM差速请求。 */
 #define LINE_TRACKING_TURN_LIMIT_NUMERATOR             3
 #define LINE_TRACKING_TURN_LIMIT_DENOMINATOR           2
 /* START前的防御性初值；每次START都会按基础速度重新设置。 */
@@ -81,7 +79,7 @@
 
 /*
  * 弯道速度=min(基础速度×比例, 绝对上限)。提高任一值都会更快过弯，
- * 但会增大离心和冲线风险；当前150RPM直线在深弯仍限制为30RPM。
+ * 但会增大离心和冲线风险；例如150RPM直线在深弯仍限制为30RPM。
  */
 #define LINE_TRACKING_CORNER_SPEED_PERCENT            50
 #define LINE_TRACKING_CORNER_SPEED_MAX_RPM            30
@@ -103,11 +101,6 @@
 /* ========================================================================== */
 /* 参数关系检查                                                              */
 /* ========================================================================== */
-
-#if LINE_TRACKING_DEFAULT_BASE_RPM < 1 || \
-    LINE_TRACKING_DEFAULT_BASE_RPM > LINE_TRACKING_MAX_BASE_RPM
-#error "LINE_TRACKING_DEFAULT_BASE_RPM must be within valid base range"
-#endif
 
 #if LINE_TRACKING_CORNER_SPEED_PERCENT < 1 || \
     LINE_TRACKING_CORNER_SPEED_PERCENT > 100

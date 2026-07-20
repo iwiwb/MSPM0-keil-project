@@ -405,7 +405,7 @@ static int32_t tracking_base_target(int32_t requested_base,
 /**
  * @brief 以不对称斜坡让当前基础速度靠近目标。
  * @details 出弯加速使用固定小步长；进弯减速按START速度同比放大，确保
- * 150RPM不会仍按50RPM的减速能力处理。减速快、加速慢可降低冲出弯道风险。
+ * 例如150RPM不会仍按50RPM的减速能力处理。减速快、加速慢可降低冲线风险。
  */
 static int32_t approach_base(int32_t current,
                              int32_t target,
@@ -469,7 +469,7 @@ static void update_motion(line_tracking_control_t *ctx,
                            -out->position : out->position;
 
     /* 丢线期间保持计时器满值而不递减；重新捕线或仍处于深弯时重新
-     * 装载保持时间，防止传感器刚碰到线便恢复150RPM。 */
+     * 装载保持时间，防止传感器刚碰到线便立刻恢复测试直线速度。 */
     if (!out->line_detected) {
         ctx->motion_line_was_lost = true;
         ctx->corner_recovery_ticks =
