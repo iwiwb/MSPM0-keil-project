@@ -60,6 +60,8 @@ static uint32_t g_run_ticks = 0U;
 #define LINE_BASE_ACCEL_RPM_PER_TICK         1  /* 出弯缓慢恢复，25->50需250ms */
 #define LINE_BASE_DECEL_RPM_PER_TICK         3  /* 进弯及时减速，50->25需90ms */
 #define LINE_CORNER_RECOVERY_TICKS         30U  /* 深弯后保持弯道速度300ms */
+/* 最终轮速目标只限制加速，减速/制动立即执行，避免重捕后单轮突然提速。 */
+#define LINE_TRACKING_WHEEL_ACCEL_RPM_PER_TICK 2
 
 #if LINE_CORNER_SPEED_PERCENT < 1 || LINE_CORNER_SPEED_PERCENT > 100
 #error "LINE_CORNER_SPEED_PERCENT must be in range 1..100"
@@ -68,6 +70,30 @@ static uint32_t g_run_ticks = 0U;
 static int32_t average_count(const speed_service_state_t *speed)
 {
     return (int32_t)(((int64_t)speed->left_count + speed->right_count) / 2);
+}
+
+/* 最终轮速整形：仅限制绝对值增大，减速与跨零回零立即执行，
+ * 保证转弯内轮减速和制动能力不受平滑拖累。 */
+int32_t line_tracking_service_limit_wheel_accel(int32_t current,
+                                                int32_t target)
+{
+    if (current != 0 && target != 0 &&
+        ((current < 0) != (target < 0))) {
+        return 0;
+    }
+
+    int32_t current_abs = (current < 0) ? -current : current;
+    int32_t target_abs = (target < 0) ? -target : target;
+    if (target_abs <= current_abs) {
+        return target;
+    }
+
+    int32_t next_abs = current_abs +
+                       LINE_TRACKING_WHEEL_ACCEL_RPM_PER_TICK;
+    if (next_abs > target_abs) {
+        next_abs = target_abs;
+    }
+    return (target < 0) ? -next_abs : next_abs;
 }
 
 /** 按宏定义比例计算深弯/丢线时的基础速度，至少保留1 RPM。 */

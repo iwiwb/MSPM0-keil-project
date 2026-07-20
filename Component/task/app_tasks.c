@@ -53,8 +53,6 @@
 /* ── 循迹应用参数：只决定按键默认行为，不属于循迹 PID 参数 ── */
 #define TRACKING_DEBUG_PRINT_ENABLE       1   /**< 1=每 100ms 输出 UART 遥测 */
 #define TRACKING_DEFAULT_BASE_RPM         50  /**< PB21 启动时使用的基础速度 */
-/* 最终轮速目标只限制加速，减速/制动立即执行，避免重捕后单轮突然提速。 */
-#define TRACKING_WHEEL_ACCEL_RPM_PER_TICK 2
 
 /*
  * PA18 可选择的定距档位（编码器累计计数平均值，非毫米/厘米）。
@@ -233,27 +231,6 @@ static void key_task(void *pvParameters)
     }
 }
 
-/** 仅限制轮速绝对值增大；减速立即执行，反转时先回到零。 */
-static int32_t tracking_limit_wheel_accel(int32_t current, int32_t target)
-{
-    if (current != 0 && target != 0 &&
-        ((current < 0) != (target < 0))) {
-        return 0;
-    }
-
-    int32_t current_abs = (current < 0) ? -current : current;
-    int32_t target_abs = (target < 0) ? -target : target;
-    if (target_abs <= current_abs) {
-        return target;
-    }
-
-    int32_t next_abs = current_abs + TRACKING_WHEEL_ACCEL_RPM_PER_TICK;
-    if (next_abs > target_abs) {
-        next_abs = target_abs;
-    }
-    return (target < 0) ? -next_abs : next_abs;
-}
-
 /**
  * @brief  10ms 循迹外环任务，也是串级控制的时序入口。
  *
@@ -328,10 +305,12 @@ static void tracking_task(void *pvParameters)
                     (int64_t)tracking.base_rpm - tracking.turn_rpm);
                 int32_t right_rpm = util_clamp_i64_to_i32(
                     (int64_t)tracking.base_rpm + tracking.turn_rpm);
-                g_applied_left_rpm = tracking_limit_wheel_accel(
-                    g_applied_left_rpm, left_rpm);
-                g_applied_right_rpm = tracking_limit_wheel_accel(
-                    g_applied_right_rpm, right_rpm);
+                g_applied_left_rpm =
+                    line_tracking_service_limit_wheel_accel(
+                        g_applied_left_rpm, left_rpm);
+                g_applied_right_rpm =
+                    line_tracking_service_limit_wheel_accel(
+                        g_applied_right_rpm, right_rpm);
                 (void)speed_service_set_target(g_applied_left_rpm,
                                                g_applied_right_rpm);
                 g_was_tracking = true;

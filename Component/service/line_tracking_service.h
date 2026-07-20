@@ -84,4 +84,14 @@ bool line_tracking_service_get_state(line_tracking_service_state_t *out);
  */
 bool line_tracking_service_is_active_snapshot(void);
 
+/**
+ * @brief  对最终下发的左右轮目标做“只限加速”整形。
+ * @param  current  本轮已应用的轮速目标（保留跨周期状态）
+ * @param  target   本周期循迹合成的目标轮速
+ * @return 整形后应下发的轮速；减速/反转回零/制动立即生效。
+ * @note   加速每10ms最多2 RPM，转弯内轮减速和停车不受限制。
+ */
+int32_t line_tracking_service_limit_wheel_accel(int32_t current,
+                                                int32_t target);
+
 #endif /* LINE_TRACKING_SERVICE_H */
