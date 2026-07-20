@@ -1,5 +1,12 @@
+/**
+ * @file line_tracking_control.c
+ * @brief 八路灰度循线纯算法外环。
+ *
+ * @details 本文件不依赖FreeRTOS、编码器或电机驱动，只把灰度位置误差
+ * 转换为差速修正turn_rpm。基础速度和左右轮目标由上层设置与合成，结构
+ * 对应“角度外环输出turn，速度内环接收base±turn”的串级控制边界。
+ */
 #include "control/line_tracking_control.h"
-#include "common/util.h"
 #include <stddef.h>
 #include <string.h>
 
@@ -8,12 +15,9 @@
 #define LINE_PID_KI_MILLI             0
 #define LINE_PID_KD_MILLI             8
 #define LINE_TURN_LIMIT_RPM           25
-#define LINE_BASE_MAX_RPM             20
-#define LINE_BASE_MIN_RPM             10
 #define LINE_STRENGTH_MIN             800U
 #define LINE_LOST_SEARCH_TICKS        30U
 #define LINE_LOST_SEARCH_TURN_RPM     12
-#define LINE_POSITION_FULL_SCALE      (7 * 1024)
 
 static const int8_t g_line_weights[GRAY_SENSOR_CHANNEL_COUNT] = {
     -7, -5, -3, -1, 1, 3, 5, 7
@@ -65,6 +69,7 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
     }
     out->sensor_valid = true;
 
+    /* 黑色越深strength越大，使用八路空间权重计算黑线中心位置。 */
     for (channel = 0U; channel < GRAY_SENSOR_CHANNEL_COUNT; channel++) {
         uint32_t strength = GRAY_SENSOR_ADC_FULL_SCALE -
                             sensor->normalized[channel];
@@ -75,14 +80,6 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
 
     if (strength_sum >= LINE_STRENGTH_MIN) {
         int32_t position = (int32_t)(weighted_sum / strength_sum);
-        int32_t abs_position = util_abs_i32(position);
-        int32_t speed_reduction =
-            ((LINE_BASE_MAX_RPM - LINE_BASE_MIN_RPM) * abs_position) /
-            LINE_POSITION_FULL_SCALE;
-
-        if (speed_reduction > (LINE_BASE_MAX_RPM - LINE_BASE_MIN_RPM)) {
-            speed_reduction = LINE_BASE_MAX_RPM - LINE_BASE_MIN_RPM;
-        }
 
         ctx->lost_ticks = 0U;
         ctx->last_position = position;
@@ -92,14 +89,12 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
         } else if (position > 128) {
             ctx->search_direction = 1;
         }
+        /* 正常循线只发布turn，不在纯算法层混入基础速度或轮速合成。 */
         out->line_detected = true;
         out->position = position;
         out->steering_error = -position;
-        out->base_rpm = LINE_BASE_MAX_RPM - speed_reduction;
         out->turn_rpm = pid_pos_compute_error(&ctx->steering_pid,
                                               out->steering_error);
-        out->left_target_rpm = out->base_rpm - out->turn_rpm;
-        out->right_target_rpm = out->base_rpm + out->turn_rpm;
         return;
     }
 
@@ -120,6 +115,4 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
     }
     out->turn_rpm = (ctx->search_direction < 0) ?
                     LINE_LOST_SEARCH_TURN_RPM : -LINE_LOST_SEARCH_TURN_RPM;
-    out->left_target_rpm = -out->turn_rpm;
-    out->right_target_rpm = out->turn_rpm;
 }

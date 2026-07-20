@@ -2,7 +2,6 @@
 #include "task.h"
 #include "ti_msp_dl_config.h"
 #include "task/app_tasks.h"
-#include "common/util.h"
 #include "encoder/encoder.h"
 #include "gray_sensor/gray_sensor.h"
 #include "led/key.h"
@@ -13,12 +12,13 @@
 #include "service/speed_service.h"
 #include "tb6612/tb6612.h"
 #include "UART/uart0.h"
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 
 #define TRACKING_DEBUG_PRINT_ENABLE       1
-#define TRACKING_BRAKE_MARGIN_COUNTS      300
+#define TRACKING_DEFAULT_BASE_RPM         20
 #define TRACKING_DISTANCE_PRESET_COUNT    4U
 
 static const int32_t g_tracking_distance_presets[
@@ -145,16 +145,29 @@ bool app_tasks_get_distance_status(app_distance_status_t *out)
 }
 
 bool app_tasks_start_line_tracking(int32_t target_counts,
-                                   int32_t brake_margin)
+                                   int32_t base_rpm)
 {
-    if (!motion_try_claim(MOTION_MODE_LINE_TRACKING)) {
-        return false;
+    bool started = false;
+
+    /*
+     * 对外只暴露“距离 + 基础速度”。制动余量属于循线service内部策略，
+     * 外部调用者不需要知道距离状态机的实现细节。
+     *
+     * 暂停任务调度，把“占用模式→投递START→清ESTOP”作为一个不可被
+     * control_task插入的事务；硬件中断仍可响应，且队列操作不阻塞。
+     */
+    vTaskSuspendAll();
+    if (motion_try_claim(MOTION_MODE_LINE_TRACKING)) {
+        if (line_tracking_service_start(target_counts, base_rpm)) {
+            /* 新的显式START命令允许解除上一次故障留下的ESTOP锁存。 */
+            speed_service_clear_emergency_stop();
+            started = true;
+        } else {
+            motion_mode_set(MOTION_MODE_IDLE);
+        }
     }
-    if (!line_tracking_service_start(target_counts, brake_margin)) {
-        motion_mode_set(MOTION_MODE_IDLE);
-        return false;
-    }
-    return true;
+    (void)xTaskResumeAll();
+    return started;
 }
 
 bool app_tasks_abort_line_tracking(void)
@@ -221,9 +234,44 @@ static void handle_control_keys(void)
         motion_mode_set(MOTION_MODE_IDLE);
     } else {
         int32_t target = g_tracking_distance_presets[g_distance_preset_index];
+        /* PB21只调用公开API，不直接操作循线service或速度目标。 */
         (void)app_tasks_start_line_tracking(target,
-                                            TRACKING_BRAKE_MARGIN_COUNTS);
+                                            TRACKING_DEFAULT_BASE_RPM);
     }
+}
+
+/** 将64位中间结果安全收敛到速度服务使用的int32_t范围。 */
+static int32_t clamp_i64_to_i32(int64_t value)
+{
+    if (value > INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (value < INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (int32_t)value;
+}
+
+/**
+ * @brief 将循线外环的“基础速度 + 差速修正”合成为两轮速度目标。
+ *
+ * 该边界参考角度闭环串速度闭环：line_tracking_control只计算turn，
+ * line_tracking_service只发布base/turn，task胶水层负责base±turn并下发
+ * speed_service，避免循线算法直接依赖两轮速度内环。
+ */
+static bool apply_line_tracking_target(
+    const line_tracking_service_state_t *state)
+{
+    if (state == NULL || !state->active || !state->output_valid ||
+        state->fault != LINE_TRACK_FAULT_NONE) {
+        return false;
+    }
+
+    int32_t left_rpm = clamp_i64_to_i32(
+        (int64_t)state->base_rpm - state->turn_rpm);
+    int32_t right_rpm = clamp_i64_to_i32(
+        (int64_t)state->base_rpm + state->turn_rpm);
+    return speed_service_set_target(left_rpm, right_rpm);
 }
 
 /*
@@ -277,7 +325,20 @@ static void control_task(void *pvParameters)
         line_tracking_service_step_10ms();
 
         if (mode == MOTION_MODE_LINE_TRACKING) {
-            if (!line_tracking_service_is_active_snapshot()) {
+            line_tracking_service_state_t tracking;
+            if (!line_tracking_service_get_state(&tracking)) {
+                /* 状态队列异常时不能沿用上一周期轮速。 */
+                speed_service_emergency_stop();
+                (void)line_tracking_service_abort();
+                motion_mode_set(MOTION_MODE_IDLE);
+            } else if (!tracking.active) {
+                /* 正常到达、用户中止或service故障都统一在胶水层归零。 */
+                (void)speed_service_set_target(0, 0);
+                motion_mode_set(MOTION_MODE_IDLE);
+            } else if (!apply_line_tracking_target(&tracking)) {
+                /* 活动状态却没有有效base/turn，按控制链故障锁存制动。 */
+                speed_service_emergency_stop();
+                (void)line_tracking_service_abort();
                 motion_mode_set(MOTION_MODE_IDLE);
             }
         } else if (mode == MOTION_MODE_STRAIGHT_DISTANCE) {
@@ -325,6 +386,7 @@ static void oled_task(void *pvParameters)
 {
     (void)pvParameters;
     app_line_tracking_status_t status;
+    app_wheel_speed_t wheel;
 
     OLED_Init();
     OLED_Clear();
@@ -336,15 +398,17 @@ static void oled_task(void *pvParameters)
         if (!app_tasks_get_line_tracking_status(&status)) {
             OLED_vsprint(0, 0, 16, "wait service");
         } else {
+            bool wheel_ok = app_tasks_get_wheel_speed(&wheel);
             OLED_vsprint(0, 0, 16, "D:%ld R:%ld",
                          (long)status.selected_distance_counts,
                          (long)status.control.remaining_counts);
             OLED_vsprint(0, 16, 16, "E:%ld T:%ld",
                          (long)status.control.line_position,
                          (long)status.control.turn_rpm);
+            /* 左右目标来自task胶水层合成后的速度服务快照。 */
             OLED_vsprint(0, 32, 16, "L:%ld R:%ld",
-                         (long)status.control.left_target_rpm,
-                         (long)status.control.right_target_rpm);
+                         wheel_ok ? (long)wheel.left_target_rpm : 0L,
+                         wheel_ok ? (long)wheel.right_target_rpm : 0L);
             OLED_vsprint(0, 48, 16, "%s %s O:%lu",
                          status.control.active ? "TRACK" :
                          (status.control.reached ? "DONE" : "STOP"),
@@ -361,21 +425,25 @@ static void debug_task(void *pvParameters)
 {
     (void)pvParameters;
     app_line_tracking_status_t status;
-    char buffer[192];
+    app_wheel_speed_t wheel;
+    char buffer[224];
     uint32_t sequence = 0U;
 
     for (;;) {
-        if (app_tasks_get_line_tracking_status(&status)) {
+        if (app_tasks_get_line_tracking_status(&status) &&
+            app_tasks_get_wheel_speed(&wheel)) {
             snprintf(buffer, sizeof(buffer),
-                     "TEL seq=%lu t=%lu en=%u line=%u pos=%ld turn=%ld l=%ld r=%ld travel=%ld remain=%ld fault=%u ov=%lu\r\n",
+                     "TEL seq=%lu t=%lu en=%u valid=%u line=%u pos=%ld base=%ld turn=%ld l=%ld r=%ld travel=%ld remain=%ld fault=%u ov=%lu\r\n",
                      (unsigned long)sequence++,
                      (unsigned long)xTaskGetTickCount(),
                      status.control.active ? 1U : 0U,
+                     status.control.output_valid ? 1U : 0U,
                      status.control.line_detected ? 1U : 0U,
                      (long)status.control.line_position,
+                     (long)status.control.base_rpm,
                      (long)status.control.turn_rpm,
-                     (long)status.control.left_target_rpm,
-                     (long)status.control.right_target_rpm,
+                     (long)wheel.left_target_rpm,
+                     (long)wheel.right_target_rpm,
                      (long)status.control.travelled_counts,
                      (long)status.control.remaining_counts,
                      (unsigned int)status.control.fault,

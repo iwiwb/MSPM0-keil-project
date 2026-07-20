@@ -1,3 +1,16 @@
+/**
+ * @file line_tracking_service.c
+ * @brief 循线外环的RTOS适配层。
+ *
+ * @details
+ * 本层负责灰度采集、启动/中止命令队列、编码器定距和故障监督。
+ * 与速度内环的边界刻意保持为“base_rpm + turn_rpm”：
+ * - base_rpm来自公开启动API；
+ * - turn_rpm来自line_tracking_control纯算法；
+ * - 本层不合成左右轮目标，也不下发普通速度命令；
+ * - app_tasks胶水层完成left=base-turn、right=base+turn；
+ * - 故障时仍可直接锁存speed_service的紧急制动。
+ */
 #include "service/line_tracking_service.h"
 #include "control/distance_control.h"
 #include "control/line_tracking_control.h"
@@ -12,10 +25,11 @@ typedef enum {
     LINE_TRACK_CMD_ABORT
 } line_tracking_cmd_type_t;
 
+/** 长度1命令队列中的消息；START一次性携带全部循线运行参数。 */
 typedef struct {
     line_tracking_cmd_type_t type;
-    int32_t target_counts;
-    int32_t brake_margin;
+    int32_t target_counts; /* 编码器目标距离 */
+    int32_t base_rpm;      /* 两轮公共基础速度，不包含循线差速 */
 } line_tracking_cmd_t;
 
 static QueueHandle_t g_command_queue = NULL;
@@ -23,18 +37,26 @@ static QueueHandle_t g_state_queue = NULL;
 static line_tracking_control_t g_line_control;
 static distance_control_t g_distance_control;
 static line_tracking_service_state_t g_state;
+/* 保存本次START给定的基础速度；短时丢线原地搜索时状态输出可临时置0。 */
+static int32_t g_requested_base_rpm = 0;
 static int32_t g_last_average_count = 0;
 static uint16_t g_no_progress_ticks = 0U;
 static uint32_t g_run_ticks = 0U;
 
-#define LINE_NO_PROGRESS_LIMIT_TICKS 100U
-#define LINE_MAX_RUN_TICKS          6000U
+/* 制动余量是定距实现细节，不通过上层启动API暴露。 */
+#define LINE_TRACKING_BRAKE_MARGIN_COUNTS 300
+/* 限制外部基础速度，避免错误参数直接产生不合理轮速目标。 */
+#define LINE_TRACKING_MAX_BASE_RPM       100
+/* 10ms节拍下：1秒无编码器进度、60秒最长运行时间。 */
+#define LINE_NO_PROGRESS_LIMIT_TICKS     100U
+#define LINE_MAX_RUN_TICKS               6000U
 
 static int32_t average_count(const speed_service_state_t *speed)
 {
     return (int32_t)(((int64_t)speed->left_count + speed->right_count) / 2);
 }
 
+/** 将本周期传感器、外环和距离状态原子覆盖到只读快照队列。 */
 static void publish_state(const gray_sensor_data_t *sensor,
                           const line_tracking_output_t *line)
 {
@@ -47,10 +69,10 @@ static void publish_state(const gray_sensor_data_t *sensor,
     if (line != NULL) {
         g_state.line_position = line->position;
         g_state.steering_error = line->steering_error;
-        g_state.base_rpm = line->base_rpm;
-        g_state.turn_rpm = line->turn_rpm;
-        g_state.left_target_rpm = line->left_target_rpm;
-        g_state.right_target_rpm = line->right_target_rpm;
+        /* stop_tracking已清零输出时，不允许局部line变量重新覆盖turn。 */
+        if (g_state.active && g_state.output_valid) {
+            g_state.turn_rpm = line->turn_rpm;
+        }
         g_state.line_strength = line->line_strength;
         g_state.sensor_valid = line->sensor_valid;
         g_state.line_detected = line->line_detected;
@@ -62,14 +84,16 @@ static void publish_state(const gray_sensor_data_t *sensor,
     (void)xQueueOverwrite(g_state_queue, &g_state);
 }
 
+/**
+ * 统一结束循线状态。正常到达/中止仅撤销输出；故障额外锁存ESTOP。
+ * 普通(0,0)目标由app_tasks胶水层下发，避免service越过级联边界。
+ */
 static void stop_tracking(line_tracking_fault_t fault,
                           bool reached,
                           bool aborted)
 {
     if (fault != LINE_TRACK_FAULT_NONE) {
         speed_service_emergency_stop();
-    } else {
-        (void)speed_service_set_target(0, 0);
     }
     if (!reached) {
         distance_control_abort(&g_distance_control);
@@ -79,10 +103,10 @@ static void stop_tracking(line_tracking_fault_t fault,
     g_state.reached = reached;
     g_state.aborted = aborted;
     g_state.fault = fault;
+    g_requested_base_rpm = 0;
     g_state.base_rpm = 0;
     g_state.turn_rpm = 0;
-    g_state.left_target_rpm = 0;
-    g_state.right_target_rpm = 0;
+    g_state.output_valid = false;
 }
 
 bool line_tracking_service_init(void)
@@ -100,6 +124,7 @@ bool line_tracking_service_init(void)
     line_tracking_control_init(&g_line_control);
     distance_control_init(&g_distance_control);
     memset(&g_state, 0, sizeof(g_state));
+    g_requested_base_rpm = 0;
     g_last_average_count = 0;
     g_no_progress_ticks = 0U;
     g_run_ticks = 0U;
@@ -108,15 +133,16 @@ bool line_tracking_service_init(void)
 }
 
 bool line_tracking_service_start(int32_t target_counts,
-                                 int32_t brake_margin)
+                                 int32_t base_rpm)
 {
     line_tracking_cmd_t command = {
         .type = LINE_TRACK_CMD_START,
         .target_counts = target_counts,
-        .brake_margin = brake_margin,
+        .base_rpm = base_rpm,
     };
 
-    if (g_command_queue == NULL || target_counts <= 0 || brake_margin < 0) {
+    if (g_command_queue == NULL || target_counts <= 0 || base_rpm <= 0 ||
+        base_rpm > LINE_TRACKING_MAX_BASE_RPM) {
         return false;
     }
     return (xQueueOverwrite(g_command_queue, &command) == pdPASS);
@@ -140,6 +166,11 @@ void line_tracking_service_step_10ms(void)
     bool speed_ok = speed_service_get_state(&speed);
     line_tracking_cmd_t command;
 
+    /* 每周期默认无有效输出，禁止胶水层复用上一周期差速。 */
+    g_state.turn_rpm = 0;
+    g_state.output_valid = false;
+
+    /* 先处理一次性START/ABORT命令，再计算本周期外环输出。 */
     if (g_command_queue != NULL &&
         xQueueReceive(g_command_queue, &command, 0) == pdPASS) {
         if (command.type == LINE_TRACK_CMD_ABORT) {
@@ -152,11 +183,12 @@ void line_tracking_service_step_10ms(void)
                    !GRAY_SENSOR_CALIBRATION_READY) {
             stop_tracking(LINE_TRACK_FAULT_CALIBRATION, false, false);
         } else {
-            distance_control_start_progress(&g_distance_control,
-                                            command.target_counts,
-                                            command.brake_margin,
-                                            average_count(&speed));
-            speed_service_clear_emergency_stop();
+            /* 距离状态机只监督进度，不生成直行速度。 */
+            distance_control_start_progress(
+                &g_distance_control,
+                command.target_counts,
+                LINE_TRACKING_BRAKE_MARGIN_COUNTS,
+                average_count(&speed));
             line_tracking_control_reset(&g_line_control);
             g_last_average_count = average_count(&speed);
             g_no_progress_ticks = 0U;
@@ -165,9 +197,8 @@ void line_tracking_service_step_10ms(void)
             g_state.reached = distance_control_is_reached(&g_distance_control);
             g_state.aborted = false;
             g_state.fault = LINE_TRACK_FAULT_NONE;
-            if (!g_state.active) {
-                (void)speed_service_set_target(0, 0);
-            }
+            g_requested_base_rpm = command.base_rpm;
+            g_state.base_rpm = g_requested_base_rpm;
         }
     }
 
@@ -178,8 +209,7 @@ void line_tracking_service_step_10ms(void)
         } else if (++g_run_ticks > LINE_MAX_RUN_TICKS) {
             stop_tracking(LINE_TRACK_FAULT_PROGRESS, false, false);
         } else if (current_average == g_last_average_count &&
-                   (g_state.left_target_rpm != 0 ||
-                    g_state.right_target_rpm != 0) &&
+                   g_state.base_rpm != 0 &&
                    ++g_no_progress_ticks > LINE_NO_PROGRESS_LIMIT_TICKS) {
             stop_tracking(LINE_TRACK_FAULT_PROGRESS, false, false);
         } else if (distance_control_update_progress(
@@ -191,14 +221,20 @@ void line_tracking_service_step_10ms(void)
                    !GRAY_SENSOR_CALIBRATION_READY) {
             stop_tracking(LINE_TRACK_FAULT_CALIBRATION, false, false);
         } else {
+            /* 纯算法只产生turn_rpm；base_rpm保持为本次START参数。 */
             line_tracking_control_update(&g_line_control, &sensor, &line);
             if (line.stop_required) {
                 stop_tracking(line.sensor_valid ? LINE_TRACK_FAULT_LOST :
                               LINE_TRACK_FAULT_CALIBRATION,
                               false, false);
             } else {
-                (void)speed_service_set_target(line.left_target_rpm,
-                                               line.right_target_rpm);
+                /*
+                 * 正常循线使用START给定的基础速度；短时丢线保持旧版行为，
+                 * 将base临时置0，使胶水层输出(-turn,+turn)原地搜索。
+                 */
+                g_state.base_rpm = line.line_detected ?
+                                   g_requested_base_rpm : 0;
+                g_state.output_valid = true;
             }
         }
 

@@ -38,8 +38,13 @@ bool app_tasks_drive_distance(int32_t target_counts, int32_t cruise_rpm,
 bool app_tasks_abort_distance(void);
 bool app_tasks_get_distance_status(app_distance_status_t *out);
 
+/**
+ * @brief 从任务上下文启动定距循线。
+ * @param target_counts 本次行驶的编码器目标计数，必须大于0。
+ * @param base_rpm      两轮公共基础速度，循线外环只在此基础上叠加差速。
+ */
 bool app_tasks_start_line_tracking(int32_t target_counts,
-                                   int32_t brake_margin);
+                                   int32_t base_rpm);
 bool app_tasks_abort_line_tracking(void);
 bool app_tasks_get_line_tracking_status(app_line_tracking_status_t *out);
 
