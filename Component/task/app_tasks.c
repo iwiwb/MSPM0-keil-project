@@ -53,6 +53,8 @@
 /* ── 循迹应用参数：只决定按键默认行为，不属于循迹 PID 参数 ── */
 #define TRACKING_DEBUG_PRINT_ENABLE       1   /**< 1=每 100ms 输出 UART 遥测 */
 #define TRACKING_DEFAULT_BASE_RPM         50  /**< PB21 启动时使用的基础速度 */
+/* 最终轮速目标只限制加速，减速/制动立即执行，避免重捕后单轮突然提速。 */
+#define TRACKING_WHEEL_ACCEL_RPM_PER_TICK 2
 
 /*
  * PA18 可选择的定距档位（编码器累计计数平均值，非毫米/厘米）。
@@ -151,12 +153,19 @@ bool app_tasks_get_line_tracking_status(app_line_tracking_status_t *out)
     out->travelled_counts = state.travelled_counts;
     out->remaining_counts = state.remaining_counts;
     out->line_position = state.line_position;
+    out->steering_error = state.steering_error;
     out->base_rpm = state.base_rpm;
     out->turn_rpm = state.turn_rpm;
+    out->requested_turn_rpm = state.requested_turn_rpm;
+    out->line_strength = state.line_strength;
+    out->line_peak_strength = state.line_peak_strength;
+    out->strong_channel_count = state.strong_channel_count;
+    out->digital_mask = state.digital_mask;
     out->active = state.active;
     out->reached = state.reached;
     out->output_valid = state.output_valid;
     out->line_detected = state.line_detected;
+    out->reacquire_blending = state.reacquire_blending;
     out->fault = state.fault;
 
     taskENTER_CRITICAL();
@@ -224,6 +233,27 @@ static void key_task(void *pvParameters)
     }
 }
 
+/** 仅限制轮速绝对值增大；减速立即执行，反转时先回到零。 */
+static int32_t tracking_limit_wheel_accel(int32_t current, int32_t target)
+{
+    if (current != 0 && target != 0 &&
+        ((current < 0) != (target < 0))) {
+        return 0;
+    }
+
+    int32_t current_abs = (current < 0) ? -current : current;
+    int32_t target_abs = (target < 0) ? -target : target;
+    if (target_abs <= current_abs) {
+        return target;
+    }
+
+    int32_t next_abs = current_abs + TRACKING_WHEEL_ACCEL_RPM_PER_TICK;
+    if (next_abs > target_abs) {
+        next_abs = target_abs;
+    }
+    return (target < 0) ? -next_abs : next_abs;
+}
+
 /**
  * @brief  10ms 循迹外环任务，也是串级控制的时序入口。
  *
@@ -248,6 +278,8 @@ static void tracking_task(void *pvParameters)
     /* 循迹从活跃变停止的那个周期写一次 (0,0) 制动，之后不再干扰手动
      * API 目标。用边沿而非持续写，避免停止后覆盖 set_wheel_speed_target。 */
     static bool g_was_tracking = false;
+    static int32_t g_applied_left_rpm = 0;
+    static int32_t g_applied_right_rpm = 0;
 
     for (;;) {
         uint32_t notify_count = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -281,6 +313,8 @@ static void tracking_task(void *pvParameters)
             speed_service_emergency_stop();
             (void)line_tracking_service_abort();
             g_was_tracking = false;
+            g_applied_left_rpm = 0;
+            g_applied_right_rpm = 0;
         } else if (tracking.active) {
             if (!tracking.output_valid ||
                 tracking.fault != LINE_TRACK_FAULT_NONE) {
@@ -294,7 +328,12 @@ static void tracking_task(void *pvParameters)
                     (int64_t)tracking.base_rpm - tracking.turn_rpm);
                 int32_t right_rpm = util_clamp_i64_to_i32(
                     (int64_t)tracking.base_rpm + tracking.turn_rpm);
-                (void)speed_service_set_target(left_rpm, right_rpm);
+                g_applied_left_rpm = tracking_limit_wheel_accel(
+                    g_applied_left_rpm, left_rpm);
+                g_applied_right_rpm = tracking_limit_wheel_accel(
+                    g_applied_right_rpm, right_rpm);
+                (void)speed_service_set_target(g_applied_left_rpm,
+                                               g_applied_right_rpm);
                 g_was_tracking = true;
             }
         } else if (g_was_tracking) {
@@ -302,6 +341,8 @@ static void tracking_task(void *pvParameters)
              * 之后不再写，避免覆盖手动 set_wheel_speed_target 的目标。 */
             (void)speed_service_set_target(0, 0);
             g_was_tracking = false;
+            g_applied_left_rpm = 0;
+            g_applied_right_rpm = 0;
         }
 
         /* 即使 ADC/循迹故障也必须走到这里，让速度环执行停车目标。 */
@@ -414,17 +455,26 @@ static void debug_task(void *pvParameters)
         if (app_tasks_get_line_tracking_status(&status) &&
             app_tasks_get_wheel_speed(&wheel)) {
             snprintf(buffer, sizeof(buffer),
-                     "TEL seq=%lu t=%lu en=%u valid=%u line=%u pos=%ld base=%ld turn=%ld l=%ld r=%ld travel=%ld remain=%ld fault=%u ov=%lu\r\n",
+                     "TEL seq=%lu t=%lu estop=%u en=%u valid=%u line=%u mask=%u str=%lu peak=%u strong=%u pos=%ld err=%ld base=%ld blend=%u turn=%ld l=%ld r=%ld lm=%ld rm=%ld travel=%ld remain=%ld fault=%u ov=%lu\r\n",
                      (unsigned long)sequence++,
                      (unsigned long)xTaskGetTickCount(),
+                     speed_service_is_emergency_stopped() ? 1U : 0U,
                      status.active ? 1U : 0U,
                      status.output_valid ? 1U : 0U,
                      status.line_detected ? 1U : 0U,
+                     (unsigned int)status.digital_mask,
+                     (unsigned long)status.line_strength,
+                     (unsigned int)status.line_peak_strength,
+                     (unsigned int)status.strong_channel_count,
                      (long)status.line_position,
+                     (long)status.steering_error,
                      (long)status.base_rpm,
+                     status.reacquire_blending ? 1U : 0U,
                      (long)status.turn_rpm,
                      (long)wheel.left_target_rpm,
                      (long)wheel.right_target_rpm,
+                     (long)wheel.left_rpm,
+                     (long)wheel.right_rpm,
                      (long)status.travelled_counts,
                      (long)status.remaining_counts,
                      (unsigned int)status.fault,

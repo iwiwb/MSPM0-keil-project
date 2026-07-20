@@ -20,6 +20,7 @@
 #ifndef UART0_H
 #define UART0_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /**
@@ -34,6 +35,14 @@ void uart0_init(void);
  * @param  str  NULL 结尾的 ASCII 字符串
  */
 void uart0_sendStr(const char *str);
+
+/**
+ * @brief  从接收队列取一个字节（供命令解析任务使用）。
+ * @param  out          输出字节
+ * @param  timeout_ms   等待超时，0=不阻塞，portMAX_DELAY=永久等待
+ * @return true=取到字节
+ */
+bool uart0_getchar(uint8_t *out, uint32_t timeout_ms);
 
 /**
  * @brief  UART0 发送任务入口 (心跳 + 堆监控)
