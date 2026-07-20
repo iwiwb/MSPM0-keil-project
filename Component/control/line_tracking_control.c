@@ -139,11 +139,11 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
         out->steering_error = -position;
         out->turn_rpm = pid_pos_compute_error(&ctx->steering_pid,
                                               out->steering_error);
-        /* 死区：直线小偏差时不修正，抑制回正欠阻尼振荡引起的左右摆动。 */
+        /* 死区：直线小偏差时不修正，抑制回正欠阻尼振荡引起的左右摆动。
+         * 不 reset PID，保持状态连续，避免进出死区时 turn 跳变激发振荡。 */
         if (ctx->deadband > 0 && position < ctx->deadband &&
             position > -ctx->deadband) {
             out->turn_rpm = 0;
-            pid_pos_reset(&ctx->steering_pid);
         }
         ctx->last_turn = out->turn_rpm;   /* 保存供丢线时复用 */
         return;
