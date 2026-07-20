@@ -222,7 +222,7 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
         if (ctx->position_filter_cutoff > 0 &&
             abs_position < ctx->position_filter_cutoff) {
             ctx->filtered_position =
-                (ctx->filtered_position + position) / 2;
+                (ctx->filtered_position * 3 + position) / 4;
         } else {
             ctx->filtered_position = position;
         }
