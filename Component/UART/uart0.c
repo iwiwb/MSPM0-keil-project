@@ -96,16 +96,6 @@ void uart0_sendStr(const char *str)
     uart0_txUnlock();
 }
 
-bool uart0_getchar(uint8_t *out, uint32_t timeout_ms)
-{
-    if (out == NULL || xRxQueue == NULL) {
-        return false;
-    }
-    TickType_t ticks = (timeout_ms == portMAX_DELAY) ?
-                       portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
-    return xQueueReceive(xRxQueue, out, ticks) == pdTRUE;
-}
-
 /**
  * @brief  libc write() 重定向: printf → UART0
  * @param  fd    文件描述符 (忽略)

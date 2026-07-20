@@ -37,14 +37,6 @@ void uart0_init(void);
 void uart0_sendStr(const char *str);
 
 /**
- * @brief  从接收队列取一个字节（供命令解析任务使用）。
- * @param  out          输出字节
- * @param  timeout_ms   等待超时，0=不阻塞，portMAX_DELAY=永久等待
- * @return true=取到字节
- */
-bool uart0_getchar(uint8_t *out, uint32_t timeout_ms);
-
-/**
  * @brief  UART0 发送任务入口 (心跳 + 堆监控)
  * @param  arg  任务参数 (未使用)
  * @note   需通过 xTaskCreate() 创建
