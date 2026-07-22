@@ -194,7 +194,13 @@ void line_tracking_service_step_10ms(void)
     gray_sensor_data_t sensor = {0};
     line_tracking_output_t line = {0};
     speed_service_state_t speed = {0};
-    /* 每周期只采样一次；后续所有判断和control使用同一份时间一致快照。 */
+    /* 每周期只采样一次灰度；后续所有判断和control使用同一份时间一致快照。
+     * gray_sensor_read 内部完成：
+     *   1. 逐路切换 74HC4051 地址 + ADC 采样 8 次取平均（约 6.4ms）
+     *   2. 用固化标定值归一化到 0~4095，消除各路硬件差异
+     *   3. 滞回二值化生成 digital_mask
+     * sensor_ok=false 或 sensor.adc_ok=false 表示 ADC 超时（硬件异常）。
+     * speed_ok=false 表示速度服务状态不可用。 */
     bool sensor_ok = gray_sensor_read(&sensor);
     bool speed_ok = speed_service_get_state(&speed);
     line_tracking_cmd_t command;
@@ -283,7 +289,9 @@ void line_tracking_service_step_10ms(void)
             g_last_average_count = current_average;
         }
     } else if (GRAY_SENSOR_CALIBRATION_READY) {
-        /* 停止态只做无状态预览，不推进PD、丢线或轮速整形状态。 */
+        /* 停止态只做无状态预览，不推进PD、丢线或轮速整形状态。
+         * preview 调用 analyze_sensor 做判线和位置计算，但不修改控制器
+         * 的任何历史状态，供 OLED 实时观察传感器读数和黑线位置。 */
         line_tracking_control_preview(&sensor, &line);
     }
 

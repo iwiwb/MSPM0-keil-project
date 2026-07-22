@@ -54,7 +54,7 @@
 
 /* 遥测开关与PB21默认速度只服务于按键实车测试，不属于control参数。 */
 #define TRACKING_DEBUG_PRINT_ENABLE       0   /**< 1=每100ms输出UART遥测 */
-#define TRACKING_TEST_BASE_RPM           80   /**< PB21测试直线基础速度 */
+#define TRACKING_TEST_BASE_RPM           120   /**< PB21测试直线基础速度 */
 
 /* 测试速度定义在task，但仍必须服从service公开START接口的安全上限。 */
 #if TRACKING_TEST_BASE_RPM < 1 || \

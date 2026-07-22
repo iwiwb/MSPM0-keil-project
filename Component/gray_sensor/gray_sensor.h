@@ -14,7 +14,19 @@
 #include <stdint.h>
 #include "gray_sensor/gray_sensor_config.h"
 
-/** 一帧八路灰度采集与处理结果。 */
+/** 一帧八路灰度采集与处理结果。
+ *
+ * 数据流：74HC4051 逐路选通 -> ADC 采样 8 次取平均 -> raw[]
+ *        -> 标定归一化 -> normalized[] -> 滞回二值化 -> digital_mask
+ *
+ * 各字段含义：
+ * - raw[]:        12 位 ADC 原始值（0~4095），未经标定修正
+ * - normalized[]: 归一化值（0~4095），0=纯黑/4095=纯白，已消除各路差异
+ * - digital_mask: 滞回二值掩码，bit=1 白底/bit=0 黑线，中间区保持上次
+ * - valid_mask:   标定有效性掩码，bit=1 表示该路 white-black>=100
+ * - adc_ok:       true=本帧 8 路 ADC 转换均未超时
+ *
+ * 循迹算法使用 normalized[] 做加权位置计算，不用 digital_mask。 */
 typedef struct {
     uint16_t raw[GRAY_SENSOR_CHANNEL_COUNT];        /**< 原始 ADC 值 */
     uint16_t normalized[GRAY_SENSOR_CHANNEL_COUNT]; /**< 归一化值（0~4095） */

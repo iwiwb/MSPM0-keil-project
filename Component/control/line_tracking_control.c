@@ -17,7 +17,14 @@
 /* 灰度帧分析：无状态，可同时供运行控制和停止态预览使用                       */
 /* ========================================================================== */
 
-/** 八路物理顺序必须与AD0~AD2扫描顺序一致，数值来自统一配置。 */
+/**
+ * 八路空间权重，从左到右依次为 -7,-5,-3,-1,1,3,5,7。
+ * 数组下标必须与 gray_sensor_scan_raw 的 AD0~AD2 扫描顺序一致
+ * （REVERSE_ORDER=0 时 [0]=CH1=最左通道，[7]=CH8=最右通道）。
+ * 权重的最大绝对值(7)乘以 POSITION_SCALE(1024) 决定了位置的量程：
+ *   理论范围 = +/-7 * 1024 = +/-7168
+ *   实际运行中多路同时有强度，position 通常在 +/-5000~6000 左右。
+ */
 static const int8_t g_line_weights[GRAY_SENSOR_CHANNEL_COUNT] =
     LINE_TRACKING_POSITION_WEIGHTS;
 
@@ -27,8 +34,29 @@ static const int8_t g_line_weights[GRAY_SENSOR_CHANNEL_COUNT] =
  * @param out    输出统计字段；调用者必须提前清零
  * @return true=传感器帧结构有效；false=ADC或标定掩码无效
  *
- * @note strength=4095-normalized，黑色越深数值越大。逐路强黑数量为
- * 1~4才认为看到了正常线；0路视为全白，5~8路视为过宽黑区/阴影。
+ * @details 本函数是灰度数据进入控制算法的入口，完成三件事：
+ *
+ * 1. 黑色强度计算（逐路）
+ *    strength = 4095 - normalized
+ *    归一化后 0=纯黑/4095=纯白，取反后 strength 越大表示黑色越深。
+ *    同时统计：
+ *    - line_strength:        8 路强度总和（整体黑度参考）
+ *    - line_peak_strength:   单路最大强度（最黑那路有多黑）
+ *    - strong_channel_count: 强度>=1000 的路数（压在黑线上的通道数）
+ *
+ * 2. 判线（line_detected）
+ *    strong_channel_count:
+ *      1~4 路 = 正常黑线（线宽在 1~4 个传感器宽度内）
+ *      0 路   = 全白（丢线，无黑线可见）
+ *      5~8 路 = 黑区过宽/阴影/十字路口（也按丢线处理）
+ *
+ * 3. 加权位置（position）
+ *    position = sum(strength[i] * weight[i] * 1024) / sum(strength[i])
+ *    本质是各路黑色强度的加权平均，权重按空间位置排列。
+ *    结果左负右正，约 +/-7168，0 表示线在传感器正下方中心。
+ *    只在 line_detected=true 时才计算 position（丢线时保持上次值）。
+ *
+ * @note 本函数无状态，可同时供运行态 update 和停止态 preview 使用。
  */
 static bool analyze_sensor(const gray_sensor_data_t *sensor,
                            line_tracking_output_t *out)
@@ -36,33 +64,51 @@ static bool analyze_sensor(const gray_sensor_data_t *sensor,
     int64_t weighted_sum = 0;
     uint32_t strength_sum = 0U;
 
+    /* 前置检查：ADC 成功 + 8 路标定全有效，否则直接判定传感器无效 */
     if (sensor == NULL || !sensor->adc_ok ||
         sensor->valid_mask != 0xFFU) {
         return false;
     }
     out->sensor_valid = true;
 
+    /* 逐路计算黑色强度并累计加权位置 */
     for (uint8_t channel = 0U;
          channel < GRAY_SENSOR_CHANNEL_COUNT;
          channel++) {
+        /* strength = 4095 - normalized：取反使黑色越深数值越大
+         * 例：normalized=0(纯黑) -> strength=4095
+         *     normalized=4095(纯白) -> strength=0 */
         uint32_t strength = GRAY_SENSOR_ADC_FULL_SCALE -
                             sensor->normalized[channel];
         strength_sum += strength;
+
+        /* 记录单路最大强度（最黑那路，用于诊断线质量） */
         if (strength > out->line_peak_strength) {
             out->line_peak_strength = (uint16_t)strength;
         }
+
+        /* 强度>=1000 算“明确压在黑线上”，计入强黑通道数 */
         if (strength >= GRAY_SENSOR_LINE_STRONG_MIN) {
             out->strong_channel_count++;
         }
+
+        /* 加权累加：strength * 空间权重 * 1024(放大因子)
+         * 权重从左到右: -7,-5,-3,-1,1,3,5,7
+         * 左侧通道权重为负，右侧为正，使 position 左负右正 */
         weighted_sum += (int64_t)strength * g_line_weights[channel] *
                         LINE_TRACKING_POSITION_SCALE;
     }
     out->line_strength = strength_sum;
 
-    /* 0路强黑为全白，5~8路强黑为过宽黑区/阴影，均按丢线处理。 */
+    /* 判线：1~4 路强黑 = 正常线，0 路或 5~8 路均为丢线
+     * 0 路 = 全白（无黑线）；5~8 路 = 黑区过宽/阴影/十字路口 */
     out->line_detected = out->strong_channel_count > 0U &&
         out->strong_channel_count <= GRAY_SENSOR_LINE_STRONG_CHANNEL_MAX;
     if (out->line_detected) {
+        /* position = 加权和 / 总强度 = 黑色强度的加权平均位置
+         * 例：只有最右通道纯黑 -> (4095*7*1024)/4095 = 7168
+         *     只有最左通道纯黑 -> (4095*(-7)*1024)/4095 = -7168
+         *     多路有强度时 position 在两者之间，0 = 线在正中心 */
         out->position = (int32_t)(weighted_sum / strength_sum);
     }
     return true;
