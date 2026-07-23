@@ -80,7 +80,7 @@
  * │ 赛道/任务需要更长的运行时间→ 增大（如 12000 = 2分钟）。                   │
  * │ 测试短赛道希望快速超时保护→ 减小。                                        │
  * └──────────────────────────────────────────────────────────────────────┘ */
-#define LINE_TRACKING_MAX_RUN_TICKS                 6000U  /* 单次最长60s */
+#define LINE_TRACKING_MAX_RUN_TICKS                 12000U  /* 单次最长120s */
 
 /* 最多搜索5s：丢线后持续搜索黑线的最长时间，超时则故障停车。
  *
@@ -135,7 +135,7 @@
 #define LINE_TRACKING_PID_KP_SWITCH_THRESHOLD          0
 #define LINE_TRACKING_PID_KP_RELEASE_THRESHOLD         0
 #define LINE_TRACKING_PID_KI_MILLI                     0
-#define LINE_TRACKING_PID_KD_MILLI                    20
+#define LINE_TRACKING_PID_KD_MILLI                    25
 
 /* 八路从左到右的空间权重；位置结果约为±7×POSITION_SCALE。
  * 每路灰度强度 × 权重 → 加权平均 → position。
@@ -240,7 +240,7 @@
  * │ 丢线后原地打转太猛→ 减小比例（如 20%）。                                   │
  * │ 此值与基础速度联动：高速时需要更大搜索turn才能在有限距离内转回。            │
  * └──────────────────────────────────────────────────────────────────────┘ */
-#define LINE_TRACKING_LOST_SEARCH_TURN_PERCENT        30
+#define LINE_TRACKING_LOST_SEARCH_TURN_PERCENT        25
 
 /* 方向锁存解除条件。锁存(corner_direction_locked)在丢线时开启，期间：
  *   - PD 反打被拦截：PD 想往锁存方向的反方向转→ 强制清零，只能逐步回零
@@ -261,8 +261,8 @@
  * │ 急弯正常但缓弯出弯太慢→ 增大 POSITION 或减小 TICKS，缩短锁存。          │
  * │ 注意：TICKS=1 风险最高，单帧噪声即可误解锁，建议至少保持 2。            │
  * └──────────────────────────────────────────────────────────────────────┘ */
-#define LINE_TRACKING_DIRECTION_RELEASE_POSITION     800
-#define LINE_TRACKING_DIRECTION_RELEASE_TICKS          3U  /* 30ms */
+#define LINE_TRACKING_DIRECTION_RELEASE_POSITION     1200
+#define LINE_TRACKING_DIRECTION_RELEASE_TICKS          2U  /* 30ms */
 
 /* 重捕平滑窗口（转向侧，独立于方向锁存）。
  * 丢线→重捕切换瞬间启动 BLEND_TICKS 个周期的平滑窗口，
@@ -275,8 +275,8 @@
  * │ 想让重捕后PD更早接管转向→ 减小 TICKS（如 10）+ 增大 STEP（如 24）。      │
  * │ 平滑窗口与方向锁存解除时间不一定一致，取较晚者才是 turn 真正自由时刻。    │
  * └──────────────────────────────────────────────────────────────────────┘ */
-#define LINE_TRACKING_REACQUIRE_BLEND_STEP_RPM        16
-#define LINE_TRACKING_REACQUIRE_BLEND_TICKS           20U  /* 200ms */
+#define LINE_TRACKING_REACQUIRE_BLEND_STEP_RPM        8
+#define LINE_TRACKING_REACQUIRE_BLEND_TICKS           8U  /* 200ms */
 
 /* ========================================================================== */
 /* 第四节：弯道基础速度与最终轮速整形                                        */
@@ -300,7 +300,7 @@
  * │  │  深弯仍冲线→ 减小（如 20）。弯道太慢影响成绩→ 增大（如 40）。             │
  * │  └──────────────────────────────────────────────────────────────────────┘
  * └──────────────────────────────────────────────────────────────────────┘ */
-#define LINE_TRACKING_CORNER_SPEED_PERCENT            50
+#define LINE_TRACKING_CORNER_SPEED_PERCENT            30
 #define LINE_TRACKING_CORNER_SPEED_MAX_RPM            30
 
 /* |position|从FULL到CORNER之间对基础速度做线性插值。
@@ -315,7 +315,7 @@
  * │ 希望中弯就开始大幅减速→ 减小 CORNER_POSITION（如 2000）。                  │
  * │ 约束：FULL_POSITION 必须小于 CORNER_POSITION（编译器会检查）。             │
  * └──────────────────────────────────────────────────────────────────────┘ */
-#define LINE_TRACKING_SPEED_FULL_POSITION            800
+#define LINE_TRACKING_SPEED_FULL_POSITION            500
 #define LINE_TRACKING_SPEED_CORNER_POSITION         2500
 
 /* 弯速保持计时器（速度侧，与方向锁存完全独立）。
