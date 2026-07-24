@@ -9,6 +9,7 @@
 #include "tb6612/tb6612.h"
 #include "encoder/encoder.h"
 #include "gray_sensor/gray_sensor.h"
+#include "buzzer/buzzer.h"
 #include "task/app_tasks.h"
 
 static void prvSetupHardware(void)
@@ -20,6 +21,7 @@ static void prvSetupHardware(void)
     tb6612_init();
     encoder_init();
     gray_sensor_init();
+    buzzer_init();
 }
 
 int main(void)

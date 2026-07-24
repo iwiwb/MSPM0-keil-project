@@ -9,6 +9,7 @@
  */
 #include "control/line_tracking_control.h"
 #include "control/line_tracking_config.h"
+#include "buzzer/buzzer.h"
 #include "common/util.h"
 #include <stddef.h>
 #include <string.h>
@@ -356,6 +357,10 @@ static void update_detected_line(line_tracking_control_t *ctx,
 static void update_lost_line(line_tracking_control_t *ctx,
                              line_tracking_output_t *out)
 {
+    /* 首次丢线帧（有线→丢线上升沿）触发一声鸣叫 */
+    if (!ctx->steering_line_was_lost) {
+        buzzer_beep();
+    }
     ctx->lost_ticks++;
     ctx->steering_line_was_lost = true;
     ctx->reacquire_blend_ticks = 0U;
@@ -583,6 +588,7 @@ void line_tracking_control_update(line_tracking_control_t *ctx,
     if (!out->stop_required) {
         update_motion(ctx, out);
     }
+    buzzer_tick();
 }
 
 void line_tracking_control_preview(const gray_sensor_data_t *sensor,

@@ -114,11 +114,18 @@ GPIO6.associatedPins[1].interruptPriority = "3";
 GPIO6.associatedPins[1].polarity          = "RISE_FALL";
 GPIO6.associatedPins[1].pin.$assign       = "PA14";
 
+const GPIO8  = GPIO.addInstance();
+
 GPIO7.$name                              = "GPIO_KEY_DISTANCE";
 GPIO7.associatedPins[0].$name            = "PIN_KEY_DISTANCE";
 GPIO7.associatedPins[0].direction        = "INPUT";
 GPIO7.associatedPins[0].internalResistor = "PULL_DOWN";
 GPIO7.associatedPins[0].pin.$assign      = "PA18";
+
+GPIO8.$name                         = "GPIO_BUZZER";
+GPIO8.port                          = "PORTA";
+GPIO8.associatedPins[0].$name       = "PIN_7";
+GPIO8.associatedPins[0].pin.$assign = "PA7";
 
 ADC121.$name                      = "ADC_GRAY";
 ADC121.sampClkSrc                 = "DL_ADC12_CLOCK_ULPCLK";

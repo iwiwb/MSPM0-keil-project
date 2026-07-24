@@ -238,6 +238,12 @@ bool SYSCFG_DL_SYSCTL_SYSPLL_init(void);
 #define GPIO_ENCODER_RIGHT_PIN_RIGHT_B_IIDX                 (DL_GPIO_IIDX_DIO14)
 #define GPIO_ENCODER_RIGHT_PIN_RIGHT_B_PIN                      (DL_GPIO_PIN_14)
 #define GPIO_ENCODER_RIGHT_PIN_RIGHT_B_IOMUX                     (IOMUX_PINCM36)
+/* Port definition for Pin Group GPIO_BUZZER */
+#define GPIO_BUZZER_PORT                                                 (GPIOA)
+
+/* Defines for PIN_7: GPIOA.7 with pinCMx 14 on package pin 49 */
+#define GPIO_BUZZER_PIN_7_PIN                                    (DL_GPIO_PIN_7)
+#define GPIO_BUZZER_PIN_7_IOMUX                                  (IOMUX_PINCM14)
 
 
 /* clang-format on */
