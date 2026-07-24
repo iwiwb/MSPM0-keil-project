@@ -28,6 +28,7 @@
 #include "led/led.h"             /* LED 指示灯 (PA22) */
 #include "led/key.h"             /* 用户按键 (PB21, 内部上拉, 按下低电平) */
 #include "UART/uart0.h"          /* 调试串口 (printf 重定向 + 收发双任务) */
+#include "maixcam/maixcam.h"      /* MaixCam 视觉数据接收 (UART3, PB2/PB3) */
 #include "mpu6050/mpu6050.h"     /* MPU6050 姿态传感器 (I2C0 + DMP) */
 #include "tb6612/tb6612.h"       /* TB6612 双路电机驱动 (PWM + GPIO 方向) */
 #include "encoder/encoder.h"     /* 双路增量编码器 (QEI + 软件解码) */
@@ -54,6 +55,7 @@ static void prvSetupHardware(void)
     led_init();       /* LED (PA22) 已由 SysConfig 初始化，此处留作扩展 */
     key_init();       /* 按键 (PB21) 初始化消抖状态 */
     uart0_init();     /* 调试串口: 创建收发队列/互斥锁，使能 RX 中断 */
+    maixcam_init();    /* MaixCam 视觉数据接收: 创建队列, 使能 UART3 RX 中断 */
     tb6612_init();    /* 电机驱动: 设置方向脚为停止，启动 PWM 计数器 */
     encoder_init();   /* 编码器: 初始化计数/状态，使能右轮 GPIO 中断 */
 }

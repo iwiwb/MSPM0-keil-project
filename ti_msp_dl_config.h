@@ -166,6 +166,22 @@ bool SYSCFG_DL_SYSCTL_SYSPLL_init(void);
 #define UART_0_BAUD_RATE                                                (115200)
 #define UART_0_IBRD_40_MHZ_115200_BAUD                                      (21)
 #define UART_0_FBRD_40_MHZ_115200_BAUD                                      (45)
+/* Defines for UART_3 */
+#define UART_3_INST                                                        UART3
+#define UART_3_INST_FREQUENCY                                           80000000
+#define UART_3_INST_IRQHandler                                  UART3_IRQHandler
+#define UART_3_INST_INT_IRQN                                      UART3_INT_IRQn
+#define GPIO_UART_3_RX_PORT                                                GPIOB
+#define GPIO_UART_3_TX_PORT                                                GPIOB
+#define GPIO_UART_3_RX_PIN                                         DL_GPIO_PIN_3
+#define GPIO_UART_3_TX_PIN                                         DL_GPIO_PIN_2
+#define GPIO_UART_3_IOMUX_RX                                     (IOMUX_PINCM16)
+#define GPIO_UART_3_IOMUX_TX                                     (IOMUX_PINCM15)
+#define GPIO_UART_3_IOMUX_RX_FUNC                      IOMUX_PINCM16_PF_UART3_RX
+#define GPIO_UART_3_IOMUX_TX_FUNC                      IOMUX_PINCM15_PF_UART3_TX
+#define UART_3_BAUD_RATE                                                (115200)
+#define UART_3_IBRD_80_MHZ_115200_BAUD                                      (43)
+#define UART_3_FBRD_80_MHZ_115200_BAUD                                      (26)
 
 
 
@@ -247,6 +263,7 @@ void SYSCFG_DL_QEI_ENCODER_LEFT_init(void);
 void SYSCFG_DL_TIMER_0_init(void);
 void SYSCFG_DL_I2C_0_init(void);
 void SYSCFG_DL_UART_0_init(void);
+void SYSCFG_DL_UART_3_init(void);
 
 
 bool SYSCFG_DL_saveConfiguration(void);

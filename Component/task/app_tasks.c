@@ -29,6 +29,7 @@
 #include "service/attitude_service.h"
 #include "service/yaw_loop_service.h"
 #include "common/util.h"
+#include "maixcam/maixcam.h"      /* MaixCam 钢球数据接收与解析 */
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -146,160 +147,19 @@ static void led_task(void *pvParameters)
     }
 }
 
-/* 姿态任务：MPU6050 INT 通知驱动，DMP 读取后送入稳定检测。
- * 复位后等待 pitch/roll/yaw 在稳定窗口内满足阈值才发布姿态，约需 20s。 */
-static void attitude_task(void *pvParameters)
-{
-    (void)pvParameters;
 
-    /* 延迟 200ms 等外设稳定后再初始化 MPU6050。 */
-    vTaskDelay(pdMS_TO_TICKS(200));
-    if (MPU6050_Init() != 0) {
-        /* 初始化失败：发布无效姿态后挂起，避免反复重试 I2C。 */
-        attitude_service_publish_invalid();
-        for (;;) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        }
-    }
-
-    attitude_service_reset();
-    (void)ulTaskNotifyTake(pdTRUE, 0);   /* 清除启动期间残留通知 */
-    for (;;) {
-        /* 阻塞等待 PB4 中断发出的数据就绪通知。 */
-        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        mpu_attitude_t att;
-        if (Read_Quad(&att) == 0) {
-            /* att 为 Read_Quad 结构体输出，替代旧的全局变量。 */
-            attitude_service_process_sample(att.pitch, att.roll, att.yaw);
-        }
-    }
-}
-
-/* yaw 环任务：TIMER_0 10ms 通知驱动，内部每 50ms 执行一次 yaw PID。
- * yaw 先更新目标并下发左右轮速度，再通知速度环执行，保证时序。 */
-static void yaw_loop_task(void *pvParameters)
-{
-    (void)pvParameters;
-
-    for (;;) {
-        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-
-        /* yaw 环内部 5 分频，每 50ms 执行一次 yaw PID。
-         * yaw 环只输出 base_speed + turn_rpm + 前馈/姿态状态，
-         * 差速换算与速度环下发交由本胶水层完成，保证 yaw/speed 两环可独立使用。 */
-        bool control_ran = yaw_loop_service_step_10ms();
-
-        if (control_ran) {
-            app_yaw_status_t yaw = {0};
-            if (yaw_loop_service_get_status(&yaw) && yaw.enabled) {
-                if (!yaw.attitude_valid) {
-                    /* 姿态失效：安全停车。 */
-                    (void)speed_service_set_target(0, 0);
-                } else {
-                    /* 差速换算：左轮减 turn_rpm、右轮加 turn_rpm；实测方向正确。 */
-                    int32_t left_cmd_rpm = yaw.base_speed_rpm - yaw.turn_rpm;
-                    int32_t right_cmd_rpm = yaw.base_speed_rpm + yaw.turn_rpm;
-                    (void)speed_service_set_target_with_ff(left_cmd_rpm,
-                                                           right_cmd_rpm,
-                                                           yaw.speed_ff_enable);
-                }
-            }
-        }
-
-        /* 每次被唤醒都通知速度环，速度环内部自行分频 50ms。 */
-        if (g_speed_loop_task_handle != NULL) {
-            xTaskNotifyGive(g_speed_loop_task_handle);
-        }
-    }
-}
-
-/* 速度环任务：启动 TIMER_0 后由 yaw_loop_task 通知驱动。
- * 10ms 采样编码器，50ms 执行速度 PID。 */
-static void speed_loop_task(void *pvParameters)
-{
-    (void)pvParameters;
-
-    /* 优先级 3，需允许 FreeRTOS FromISR API 的逻辑优先级。 */
-    NVIC_SetPriority(TIMER_0_INST_INT_IRQN, 3);
-    NVIC_ClearPendingIRQ(TIMER_0_INST_INT_IRQN);
-    NVIC_EnableIRQ(TIMER_0_INST_INT_IRQN);
-    DL_TimerG_startCounter(TIMER_0_INST);
-
-    for (;;) {
-        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        speed_service_step_10ms();
-    }
-}
-
-/* PB21 按键任务：10ms 轮询，按下一次切换到下一档 yaw 目标角。
- * 序列：0° -> 45° -> 90° -> 135° -> 180° -> 0°，基准速度沿用当前状态。 */
-static void yaw_key_task(void *pvParameters)
-{
-    (void)pvParameters;
-    bool key_was = false;
-    int32_t yaw_deg10 = 0;
-
-    for (;;) {
-        bool key_now = key_read_user();
-
-        /* 下降沿检测：按下（低电平）且上次未按下。 */
-        if (key_now && !key_was) {
-            int32_t base_speed_rpm = 0;
-            app_yaw_status_t state = {0};
-
-            yaw_deg10 += 450;            /* +45° */
-            if (yaw_deg10 > 1800) {      /* 超过 180° 回到 0° */
-                yaw_deg10 = 0;
-            }
-
-            /* 沿用当前基准速度，避免按键切档时丢掉行走速度。 */
-            if (app_tasks_get_yaw_status(&state)) {
-                base_speed_rpm = state.base_speed_rpm;
-            }
-            (void)app_tasks_set_yaw_target(base_speed_rpm, yaw_deg10);
-        }
-
-        key_was = key_now;
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-}
-
-/* OLED 公用行：绘制 yaw 目标行（YT:目标角 ON/OFF），复用于等待/正常两种状态。 */
-static void oled_print_yaw_target(const app_yaw_status_t *yaw_state)
-{
-    int32_t tgt_abs = util_abs_i32(yaw_state->target_yaw_deg10);
-    char tgt_sign = (yaw_state->target_yaw_deg10 < 0) ? '-' : ' ';
-
-    OLED_vsprint(0, 32, 16, "YT:%c%3ld.%1ld %s", tgt_sign,
-                 (long)(tgt_abs / 10), (long)(tgt_abs % 10),
-                 yaw_state->enabled ? "ON " : "OFF");
-}
-
-/* OLED 显示任务：软件 I2C 刷屏耗时，故优先级低、200ms 刷新。
- * 三种显示状态：
- *   1. MPU 稳定中（attitude_seen=false）：提示等待约 20s；
- *   2. MPU 失效（valid=false）：提示检查硬件；
- *   3. 正常：显示 YT/YN/YE/B/T 五行 yaw 闭环状态。 */
 static void oled_task(void *pvParameters)
 {
     (void)pvParameters;
-    bool attitude_seen = false;    /* 曾读到过有效姿态，用于区分“稳定中”与“失效” */
+    maixcam_ball_t ball;          /* MaixCam 钢球检测数据快照 */
     uint16_t clear_count = 99;     /* 初始 99，首帧即清屏一次 */
 
     OLED_Init();
     OLED_Clear();
-    OLED_vsprint(0, 0, 16, "mpu init...");
+    OLED_vsprint(0, 0, 16, "Gangqiu Tracker");
     OLED_Refresh();
 
     for (;;) {
-        app_attitude_t attitude = {0};
-        app_yaw_status_t yaw_state = {0};
-
-        if (app_tasks_get_attitude(&attitude)) {
-            attitude_seen = true;
-        }
-        (void)app_tasks_get_yaw_status(&yaw_state);
-
         /* 软件 I2C 不自动清残留字符，定期整屏清除防残影。 */
         clear_count++;
         if (clear_count >= 100) {   /* 约每 20s 清屏一次 */
@@ -307,37 +167,15 @@ static void oled_task(void *pvParameters)
             clear_count = 0;
         }
 
-        if (!attitude_seen) {
-            /* MPU 还在稳定窗口内，尚未发布过有效姿态。 */
-            OLED_vsprint(0, 0, 16, "MPU stabilizing");
-            OLED_vsprint(0, 16, 16, "wait about 20s ");
-            oled_print_yaw_target(&yaw_state);
-            OLED_vsprint(0, 48, 16, "yaw not ready  ");
-        } else if (!attitude.valid) {
-            /* 曾有效但现在失效，提示检查 MPU6050 接线。 */
-            OLED_vsprint(0, 0, 16, "mpu failure    ");
-            OLED_vsprint(0, 16, 16, "yaw target: ---");
-            OLED_vsprint(0, 32, 16, "yaw now   : ---");
-            OLED_vsprint(0, 48, 16, "check MPU6050  ");
+        /* 显示 MaixCam 钢球检测数据：坐标 / 宽高 / 置信度+数量 */
+        if (maixcam_get_ball(&ball) && ball.valid) {
+            OLED_vsprint(0, 16, 16, "x:%3d y:%3d", ball.x, ball.y);
+            OLED_vsprint(0, 32, 16, "w:%3d h:%3d", ball.w, ball.h);
+            /* score 用整数百分比显示，避免 MicroLIB %.2f 链接问题 */
+            OLED_vsprint(0, 48, 16, "s:%3d%% c:%d",
+                         (int)(ball.score * 100), ball.count);
         } else {
-            /* 正常显示：符号与数值分离，角度按 X.X 格式输出。 */
-            int32_t tgt_abs = util_abs_i32(yaw_state.target_yaw_deg10);
-            int32_t now_abs = util_abs_i32(attitude.yaw_deg10);
-            int32_t err_abs = util_abs_i32(yaw_state.error_yaw_deg10);
-            char tgt_sign = (yaw_state.target_yaw_deg10 < 0) ? '-' : ' ';
-            char now_sign = (attitude.yaw_deg10 < 0) ? '-' : ' ';
-            char err_sign = (yaw_state.error_yaw_deg10 < 0) ? '-' : ' ';
-
-            OLED_vsprint(0, 0, 16, "YT:%c%3ld.%1ld %s", tgt_sign,
-                         (long)(tgt_abs / 10), (long)(tgt_abs % 10),
-                         yaw_state.enabled ? "ON " : "OFF");
-            OLED_vsprint(0, 16, 16, "YN:%c%3ld.%1ld", now_sign,
-                         (long)(now_abs / 10), (long)(now_abs % 10));
-            OLED_vsprint(0, 32, 16, "YE:%c%3ld.%1ld", err_sign,
-                         (long)(err_abs / 10), (long)(err_abs % 10));
-            OLED_vsprint(0, 48, 16, "B:%4ld T:%4ld",
-                         (long)yaw_state.base_speed_rpm,
-                         (long)yaw_state.turn_rpm);
+            OLED_vsprint(0, 32, 16, "Waiting...");
         }
 
         OLED_Refresh();
@@ -358,15 +196,9 @@ void app_tasks_start(void)
     }
 
     /* 任务表：优先级 数越高越优先，栈按实际占用留余量。 */
-    xTaskCreate(led_task,        "LED",      128, NULL, 1, NULL);
-    xTaskCreate(attitude_task,   "MPU",      512, NULL, 2,
-                &g_attitude_task_handle);
-    xTaskCreate(yaw_loop_task,   "YAW_LOOP", 384, NULL, 4,
-                &g_yaw_loop_task_handle);
-    xTaskCreate(speed_loop_task, "SPD_LOOP", 512, NULL, 3,
-                &g_speed_loop_task_handle);
-    xTaskCreate(yaw_key_task,    "YAW_KEY",  192, NULL, 2, NULL);
-    xTaskCreate(oled_task,       "OLED",     512, NULL, 1, NULL);
+    xTaskCreate(led_task,            "LED",   128, NULL, 1, NULL);
+    xTaskCreate(maixcam_parse_task,  "MAIX",  256, NULL, 2, NULL);  /* MaixCam 串口解析任务 */
+    xTaskCreate(oled_task,           "OLED",  512, NULL, 1, NULL);
 
     vTaskStartScheduler();
     while (1) {}
@@ -380,38 +212,38 @@ void GROUP1_IRQHandler(void)
 {
     BaseType_t xHigherPriorityTaskWoken = pdFALSE;
 
-    if (encoder_right_int_is_pending()) {
-        encoder_right_irq_handler();
-    }
+    // if (encoder_right_int_is_pending()) {
+    //     encoder_right_irq_handler();
+    // }
 
-    if (MPU6050_IntIsPending()) {
-        MPU6050_IntClear();
-        if (g_attitude_task_handle != NULL) {
-            vTaskNotifyGiveFromISR(g_attitude_task_handle,
-                                   &xHigherPriorityTaskWoken);
-        }
-    }
+    // if (MPU6050_IntIsPending()) {
+        // MPU6050_IntClear();
+        // if (g_attitude_task_handle != NULL) {
+        //     vTaskNotifyGiveFromISR(g_attitude_task_handle,
+        //                            &xHigherPriorityTaskWoken);
+        // }
+    // }
 
-    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+    // portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
 }
 
 /* TIMER_0 10ms 统一节拍：ZERO 中断唤醒 yaw_loop_task，由 yaw 环再通知速度环。 */
 void TIMER_0_INST_IRQHandler(void)
 {
-    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    // BaseType_t xHigherPriorityTaskWoken = pdFALSE;
 
-    switch (DL_TimerG_getPendingInterrupt(TIMER_0_INST)) {
-    case DL_TIMER_IIDX_ZERO:
-        if (g_yaw_loop_task_handle != NULL) {
-            vTaskNotifyGiveFromISR(g_yaw_loop_task_handle,
-                                   &xHigherPriorityTaskWoken);
-        }
-        break;
-    default:
-        break;
-    }
+    // switch (DL_TimerG_getPendingInterrupt(TIMER_0_INST)) {
+    // case DL_TIMER_IIDX_ZERO:
+    //     if (g_yaw_loop_task_handle != NULL) {
+    //         vTaskNotifyGiveFromISR(g_yaw_loop_task_handle,
+    //                                &xHigherPriorityTaskWoken);
+    //     }
+    //     break;
+    // default:
+    //     break;
+    // }
 
-    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+    // portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════

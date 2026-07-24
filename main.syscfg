@@ -27,6 +27,7 @@ const TIMER  = scripting.addModule("/ti/driverlib/TIMER", {}, false);
 const TIMER1 = TIMER.addInstance();
 const UART   = scripting.addModule("/ti/driverlib/UART", {}, false);
 const UART1  = UART.addInstance();
+const UART2  = UART.addInstance();
 
 /**
  * Write custom configuration values to the imported modules.
@@ -169,6 +170,15 @@ UART1.peripheral.txPin.$assign = "PA10";
 UART1.txPinConfig.$name        = "ti_driverlib_gpio_GPIOPinGeneric0";
 UART1.rxPinConfig.$name        = "ti_driverlib_gpio_GPIOPinGeneric1";
 
+UART2.$name                    = "UART_3";
+UART2.enabledInterrupts        = ["RX"];
+UART2.targetBaudRate           = 115200;
+UART2.peripheral.$assign       = "UART3";
+UART2.peripheral.rxPin.$assign = "PB3";
+UART2.peripheral.txPin.$assign = "PB2";
+UART2.txPinConfig.$name        = "ti_driverlib_gpio_GPIOPinGeneric8";
+UART2.rxPinConfig.$name        = "ti_driverlib_gpio_GPIOPinGeneric9";
+
 /**
  * Pinmux solution for unlocked pins/peripherals. This ensures that minor changes to the automatic solver in a future
  * version of the tool will not impact the pinmux you originally saw.  These lines can be completely deleted in order to
@@ -181,3 +191,4 @@ Board.peripheral.$suggestSolution                  = "DEBUGSS";
 Board.peripheral.swclkPin.$suggestSolution         = "PA20";
 Board.peripheral.swdioPin.$suggestSolution         = "PA19";
 UART1.peripheral.$suggestSolution                  = "UART0";
+UART2.peripheral.$suggestSolution                  = "UART3";

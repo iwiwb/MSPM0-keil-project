@@ -507,6 +507,21 @@
           </Files>
         </Group>
         <Group>
+          <GroupName>Component/maixcam</GroupName>
+          <Files>
+            <File>
+              <FileName>maixcam.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Component/maixcam/maixcam.c</FilePath>
+            </File>
+            <File>
+              <FileName>maixcam.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../Component/maixcam/maixcam.h</FilePath>
+            </File>
+          </Files>
+        </Group>
+        <Group>
           <GroupName>Component/oled</GroupName>
           <Files>
             <File>
