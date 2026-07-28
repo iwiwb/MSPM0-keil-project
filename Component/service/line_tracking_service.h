@@ -50,4 +50,10 @@ bool line_tracking_service_get_state(line_tracking_service_state_t *out);
 /** 从最新状态快照判断当前是否处于循迹运行状态。 */
 bool line_tracking_service_is_active_snapshot(void);
 
+/** 暂停灰度PD输出，直角机动期间由状态机独占速度目标。 */
+void line_tracking_service_pause(void);
+
+/** 恢复循迹，复位PD历史。 */
+void line_tracking_service_resume(void);
+
 #endif /* LINE_TRACKING_SERVICE_H */

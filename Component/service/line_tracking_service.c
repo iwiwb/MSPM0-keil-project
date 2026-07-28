@@ -32,6 +32,7 @@ static QueueHandle_t g_state_queue = NULL;
 static line_tracking_control_t g_line_control;
 static distance_control_t g_distance_control;
 static line_tracking_service_state_t g_state;
+static bool g_paused = false;  /* true=直角机动期间暂停灰度PD输出 */
 
 /** 取左右累计计数平均值作为小车前进距离，int64_t防止求和溢出。 */
 static int32_t average_count(const speed_service_state_t *speed)
@@ -105,8 +106,8 @@ void line_tracking_service_step_10ms(void)
         g_state.active = g_distance_control.active;
     }
 
-    /* 未启动或已经到达时不读取灰度，也不覆盖其他模式的轮速目标。 */
-    if (!g_state.active) {
+    /* 未启动、已经到达或被直角机动暂停时不读取灰度。 */
+    if (!g_state.active || g_paused) {
         return;
     }
 
@@ -161,4 +162,15 @@ bool line_tracking_service_is_active_snapshot(void)
 {
     line_tracking_service_state_t state;
     return line_tracking_service_get_state(&state) && state.active;
+}
+
+void line_tracking_service_pause(void)
+{
+    g_paused = true;
+}
+
+void line_tracking_service_resume(void)
+{
+    g_paused = false;
+    line_tracking_control_reset(&g_line_control);
 }

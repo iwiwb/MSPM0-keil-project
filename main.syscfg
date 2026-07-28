@@ -19,6 +19,9 @@ const GPIO4  = GPIO.addInstance();
 const GPIO5  = GPIO.addInstance();
 const GPIO6  = GPIO.addInstance();
 const GPIO7  = GPIO.addInstance();
+const GPIO8  = GPIO.addInstance();
+const I2C    = scripting.addModule("/ti/driverlib/I2C", {}, false);
+const I2C1   = I2C.addInstance();
 const PWM    = scripting.addModule("/ti/driverlib/PWM", {}, false);
 const PWM1   = PWM.addInstance();
 const QEI    = scripting.addModule("/ti/driverlib/QEI", {}, false);
@@ -119,6 +122,26 @@ GPIO7.associatedPins[0].$name            = "PIN_KEY_DISTANCE";
 GPIO7.associatedPins[0].direction        = "INPUT";
 GPIO7.associatedPins[0].internalResistor = "PULL_DOWN";
 GPIO7.associatedPins[0].pin.$assign      = "PA18";
+
+GPIO8.$name                               = "GPIO_MPU6050_INT";
+GPIO8.port                                = "PORTB";
+GPIO8.associatedPins[0].$name             = "PIN_MPU6050_INT";
+GPIO8.associatedPins[0].direction         = "INPUT";
+GPIO8.associatedPins[0].internalResistor  = "PULL_UP";
+GPIO8.associatedPins[0].interruptEn       = true;
+GPIO8.associatedPins[0].interruptPriority = "3";
+GPIO8.associatedPins[0].polarity          = "FALL";
+GPIO8.associatedPins[0].pin.$assign       = "PB4";
+
+I2C1.$name                             = "I2C_0";
+I2C1.basicEnableController             = true;
+I2C1.basicControllerStandardBusSpeed   = "Fast";
+I2C1.basicControllerBusSpeed            = 400000;
+I2C1.peripheral.$assign        = "I2C0";
+I2C1.peripheral.sdaPin.$assign = "PA0";
+I2C1.peripheral.sclPin.$assign = "PA1";
+I2C1.sdaPinConfig.$name        = "ti_driverlib_gpio_GPIOPinGeneric2";
+I2C1.sclPinConfig.$name        = "ti_driverlib_gpio_GPIOPinGeneric3";
 
 ADC121.$name                      = "ADC_GRAY";
 ADC121.sampClkSrc                 = "DL_ADC12_CLOCK_ULPCLK";

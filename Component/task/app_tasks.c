@@ -10,48 +10,69 @@
  * @brief FreeRTOS任务、ISR分发和应用接口。
  *
  * 控制链：TIMG12 -> TRACK -> SPD_LOOP。
- * TRACK只执行循迹service并通知SPD_LOOP；SPD_LOOP只执行速度service。
+ * TRACK执行循迹service并检测直角弯；遇到直角时先直行再角度闭环转向90°。
+ * SPD_LOOP只执行速度service。
  */
 #include "FreeRTOS.h"
 #include "task.h"
 #include "ti_msp_dl_config.h"
 #include "task/app_tasks.h"
 #include "control/line_tracking_config.h"
+#include "control/yaw_control.h"
 #include "encoder/encoder.h"
+#include "icm20602/icm20602.h"
 #include "led/key.h"
 #include "led/led.h"
 #include "oled/oled.h"
+#include "service/attitude_service.h"
 #include "service/line_tracking_service.h"
 #include "service/speed_service.h"
+#include "service/yaw_loop_service.h"
 #include "tb6612/tb6612.h"
 #include "UART/uart0.h"
+#include "common/i2c_bus.h"
+#include "common/util.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  参数与状态
+ * ═══════════════════════════════════════════════════════════════════════════ */
 
-#define LINE_TRACKING_DEFAULT_BASE_RPM         50  /* PB21默认速度；0=禁用启动 */
-
-/* 调试遥测默认关闭，避免串口输出影响10ms控制节拍。 */
 #define TRACKING_DEBUG_PRINT_ENABLE 0
 
-/* PA18循环选择的编码器距离档位，单位不是毫米或厘米。 */
 static const int32_t g_tracking_distance_presets[] = {
     50000, 100000, 150000, 200000
 };
 #define TRACKING_PRESET_COUNT \
     (sizeof(g_tracking_distance_presets) / sizeof(g_tracking_distance_presets[0]))
 
-/* TIMG12通知TRACK，TRACK完成外环后再通知SPD_LOOP。 */
 static TaskHandle_t g_tracking_task_handle = NULL;
 static TaskHandle_t g_speed_loop_task_handle = NULL;
-
-/* KEY任务写、OLED任务读，读取时使用临界区保护。 */
+static TaskHandle_t g_attitude_task_handle = NULL;
 static volatile uint8_t g_distance_preset_index = 0U;
+
+/* 直角弯状态机 */
+typedef enum {
+    CORNER_IDLE,      /**< 正常灰度循迹 */
+    CORNER_ADVANCE,   /**< 检测到直角，直行一段距离 */
+    CORNER_TURN       /**< 原地角度闭环转向90° */
+} corner_state_t;
+
+static corner_state_t g_corner_state = CORNER_IDLE;
+static uint8_t g_corner_detect_count = 0U;  /**< 连续检测到直角的帧数 */
+static int32_t g_corner_advance_start = 0;  /**< 直行段起始编码器平均值 */
+static int8_t g_corner_direction = 0;       /**< +1=左转，-1=右转 */
+
+/* 直角弯参数在 line_tracking_config.h 中定义。 */
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  对外控制 API
+ * ═══════════════════════════════════════════════════════════════════════════ */
 
 bool app_tasks_set_wheel_speed_target(int32_t left_rpm, int32_t right_rpm)
 {
-    /* 循迹运行期间由line_tracking_service独占轮速目标写入权。 */
     if (line_tracking_service_is_active_snapshot()) {
         return false;
     }
@@ -63,13 +84,42 @@ bool app_tasks_start_line_tracking(int32_t target_counts, int32_t base_rpm)
     return line_tracking_service_start(target_counts, base_rpm);
 }
 
+bool app_tasks_set_yaw_target(int32_t base_speed_rpm, int32_t target_yaw_deg10)
+{
+    return yaw_loop_service_set_target(base_speed_rpm, target_yaw_deg10);
+}
+
+int app_tasks_wait_yaw_settled(uint32_t timeout_ms)
+{
+    TickType_t start_tick = xTaskGetTickCount();
+    TickType_t timeout_ticks = pdMS_TO_TICKS(timeout_ms);
+
+    for (;;) {
+        bool done = yaw_loop_service_is_settled() &&
+                    speed_service_wheels_stopped_snapshot();
+        if (done) {
+            return 0;
+        }
+        if (timeout_ms == 0U) {
+            return 1;
+        }
+        if ((xTaskGetTickCount() - start_tick) >= timeout_ticks) {
+            return 0;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  对外状态快照 API
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
 bool app_tasks_get_wheel_speed(app_wheel_speed_t *out)
 {
     speed_service_state_t state;
     if (out == NULL || !speed_service_get_state(&state)) {
         return false;
     }
-
     out->left_rpm = state.left_rpm;
     out->right_rpm = state.right_rpm;
     out->left_target_rpm = state.left_target_rpm;
@@ -84,7 +134,6 @@ bool app_tasks_get_line_tracking_status(app_line_tracking_status_t *out)
     if (out == NULL || !line_tracking_service_get_state(&state)) {
         return false;
     }
-
     out->target_counts = state.target_counts;
     out->travelled_counts = state.travelled_counts;
     out->remaining_counts = state.remaining_counts;
@@ -100,6 +149,46 @@ bool app_tasks_get_line_tracking_status(app_line_tracking_status_t *out)
     return true;
 }
 
+bool app_tasks_get_attitude(app_attitude_t *out)
+{
+    return attitude_service_get(out);
+}
+
+bool app_tasks_get_yaw_status(app_yaw_status_t *out)
+{
+    return yaw_loop_service_get_status(out);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  直角弯检测
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/** 检查当前灰度帧是否为直角弯。返回+1=左弯，-1=右弯，0=否。 */
+static int8_t detect_corner(const app_line_tracking_status_t *status)
+{
+    uint8_t mask = status->digital_mask;
+    uint8_t strong = status->strong_channel_count;
+
+    /* 需要足够多的黑色通道且不是8路全黑（横线） */
+    if (strong < 4 || mask == 0x00) {
+        return 0;
+    }
+
+    /* 左4路全黑 → 左弯 */
+    if ((mask & 0x0F) == 0x00 && (mask & 0xF0) != 0x00) {
+        return 1;
+    }
+    /* 右4路全黑 → 右弯 */
+    if ((mask & 0xF0) == 0x00 && (mask & 0x0F) != 0x00) {
+        return -1;
+    }
+    return 0;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  FreeRTOS 任务
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
 static void led_task(void *pvParameters)
 {
     (void)pvParameters;
@@ -109,7 +198,38 @@ static void led_task(void *pvParameters)
     }
 }
 
-/** PA18选择距离；PB21只在停止状态启动，运行期间按键不停车。 */
+/** ICM20602 1kHz异步读取 + Mahony解算 + 姿态发布。 */
+static void attitude_task(void *pvParameters)
+{
+    (void)pvParameters;
+
+    vTaskDelay(pdMS_TO_TICKS(200));
+    if (icm20602_init() != 0) {
+        attitude_service_publish_invalid();
+        for (;;) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+    i2c0_enable_int();
+    attitude_service_reset();
+    (void)ulTaskNotifyTake(pdTRUE, 0);
+
+    for (;;) {
+        if (icm20602_async_start() != 0) {
+            vTaskDelay(pdMS_TO_TICKS(1));
+            continue;
+        }
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2));
+        if (icm20602_async_is_complete()) {
+            icm_attitude_t att;
+            if (icm20602_async_finish(&att) == 0) {
+                attitude_service_process_sample(att.pitch, att.roll, att.yaw);
+            }
+        }
+    }
+}
+
+/** PA18选择距离；PB21只在停止状态启动。 */
 static void key_task(void *pvParameters)
 {
     (void)pvParameters;
@@ -131,7 +251,8 @@ static void key_task(void *pvParameters)
         }
 
         if (user_pressed &&
-            !line_tracking_service_is_active_snapshot()) {
+            !line_tracking_service_is_active_snapshot() &&
+            g_corner_state == CORNER_IDLE) {
             int32_t target =
                 g_tracking_distance_presets[g_distance_preset_index];
             (void)app_tasks_start_line_tracking(
@@ -142,7 +263,10 @@ static void key_task(void *pvParameters)
     }
 }
 
-/** 外环任务：等待10ms节拍，更新轮速目标，再通知独立速度环。 */
+/**
+ * 外环任务：等待10ms节拍，执行循迹或直角机动，再通知速度环。
+ * 直角状态机：IDLE → ADVANCE → TURN → IDLE
+ */
 static void tracking_task(void *pvParameters)
 {
     (void)pvParameters;
@@ -154,7 +278,93 @@ static void tracking_task(void *pvParameters)
 
     for (;;) {
         (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        line_tracking_service_step_10ms();
+
+        switch (g_corner_state) {
+        case CORNER_IDLE: {
+            line_tracking_service_step_10ms();
+
+            /* 仅在循迹运行中检测直角弯。 */
+            app_line_tracking_status_t status;
+            if (app_tasks_get_line_tracking_status(&status) && status.active) {
+                int8_t dir = detect_corner(&status);
+                if (dir != 0) {
+                    if (++g_corner_detect_count >= CORNER_DETECT_FRAMES) {
+                        g_corner_direction = dir;
+                        g_corner_state = CORNER_ADVANCE;
+                        g_corner_detect_count = 0U;
+                        line_tracking_service_pause();
+
+                        speed_service_state_t speed = {0};
+                        (void)speed_service_get_state(&speed);
+                        g_corner_advance_start =
+                            (int32_t)(((int64_t)speed.left_count +
+                                       speed.right_count) / 2);
+                    }
+                } else {
+                    g_corner_detect_count = 0U;
+                }
+            }
+            break;
+        }
+
+        case CORNER_ADVANCE: {
+            /* 两轮同速直行，直到达到直行段计数。 */
+            speed_service_set_target(LINE_TRACKING_DEFAULT_BASE_RPM,
+                                     LINE_TRACKING_DEFAULT_BASE_RPM);
+            speed_service_state_t speed = {0};
+            (void)speed_service_get_state(&speed);
+            int32_t current_avg =
+                (int32_t)(((int64_t)speed.left_count + speed.right_count) / 2);
+            int32_t travelled = current_avg - g_corner_advance_start;
+            if (travelled < 0) {
+                travelled = -travelled;
+            }
+            if (travelled >= CORNER_ADVANCE_COUNTS) {
+                g_corner_state = CORNER_TURN;
+            }
+            break;
+        }
+
+        case CORNER_TURN: {
+            /* 读取当前yaw，设置相对90°目标，原地转向。 */
+            app_attitude_t att;
+            if (app_tasks_get_attitude(&att) && att.valid) {
+                int32_t target_yaw = yaw_normalize_deg10(
+                    att.yaw_deg10 +
+                    g_corner_direction * CORNER_TURN_TARGET_DEG10);
+                (void)yaw_loop_service_set_target(0, target_yaw);
+                g_corner_state = CORNER_TURN + 1; /* 标记已设目标 */
+            }
+            break;
+        }
+
+        default: {
+            /* CORNER_TURN+1：等待yaw到位，用户选择"一直等待"。 */
+            (void)yaw_loop_service_step_10ms();
+
+            app_yaw_status_t yaw;
+            if (app_tasks_get_yaw_status(&yaw) && yaw.enabled) {
+                if (!yaw.attitude_valid) {
+                    speed_service_set_target(0, 0);
+                } else {
+                    int32_t left = yaw.base_speed_rpm - yaw.turn_rpm;
+                    int32_t right = yaw.base_speed_rpm + yaw.turn_rpm;
+                    (void)speed_service_set_target_with_ff(
+                        left, right, yaw.speed_ff_enable);
+                }
+            }
+
+            if (yaw_loop_service_is_settled() &&
+                speed_service_wheels_stopped_snapshot()) {
+                /* 转向完成，恢复循迹。 */
+                yaw_loop_service_set_target(0, 0);
+                line_tracking_service_resume();
+                g_corner_state = CORNER_IDLE;
+            }
+            break;
+        }
+        }
+
         xTaskNotifyGive(g_speed_loop_task_handle);
     }
 }
@@ -175,10 +385,12 @@ static void oled_task(void *pvParameters)
     (void)pvParameters;
     app_line_tracking_status_t status;
     app_wheel_speed_t wheel;
+    app_attitude_t att;
+    bool attitude_seen = false;
 
     OLED_Init();
     OLED_Clear();
-    OLED_vsprint(0, 0, 16, "Gray Track Init");
+    OLED_vsprint(0, 0, 16, "Gray+Yaw Init");
     OLED_Refresh();
 
     for (;;) {
@@ -192,18 +404,42 @@ static void oled_task(void *pvParameters)
                 g_tracking_distance_presets[g_distance_preset_index];
             taskEXIT_CRITICAL();
 
+            /* 第0行：距离档位和剩余计数 */
             OLED_vsprint(0, 0, 16, "S:%ld R:%ld",
                          (long)selected,
                          (long)status.remaining_counts);
+            /* 第1行：位置和turn */
             OLED_vsprint(0, 16, 16, "P:%ld T:%ld",
                          (long)status.line_position,
                          (long)status.turn_rpm);
-            OLED_vsprint(0, 32, 16, "L:%ld R:%ld",
-                         wheel_ok ? (long)wheel.left_target_rpm : 0L,
-                         wheel_ok ? (long)wheel.right_target_rpm : 0L);
-            OLED_vsprint(0, 48, 16, "%s",
-                         status.active ? "TRACK" :
-                         (status.reached ? "DONE" : "STOP"));
+            /* 第2行：左右轮目标或yaw角度 */
+            if (app_tasks_get_attitude(&att)) {
+                attitude_seen = true;
+            }
+            if (g_corner_state != CORNER_IDLE && attitude_seen) {
+                OLED_vsprint(0, 32, 16, "Y:%ld",
+                             (long)(att.valid ? att.yaw_deg10 : 0));
+            } else {
+                OLED_vsprint(0, 32, 16, "L:%ld R:%ld",
+                             wheel_ok ? (long)wheel.left_target_rpm : 0L,
+                             wheel_ok ? (long)wheel.right_target_rpm : 0L);
+            }
+            /* 第3行：状态 */
+            const char *state_str;
+            if (g_corner_state == CORNER_ADVANCE) {
+                state_str = "ADVANCE";
+            } else if (g_corner_state >= CORNER_TURN) {
+                state_str = "TURN";
+            } else if (!attitude_seen) {
+                state_str = "ICM...";
+            } else if (status.active) {
+                state_str = "TRACK";
+            } else if (status.reached) {
+                state_str = "DONE";
+            } else {
+                state_str = "STOP";
+            }
+            OLED_vsprint(0, 48, 16, "%s", state_str);
         }
         OLED_Refresh();
         vTaskDelay(pdMS_TO_TICKS(200));
@@ -247,23 +483,30 @@ static void debug_task(void *pvParameters)
 }
 #endif
 
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  任务创建与启动
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
 void app_tasks_start(void)
 {
-    /* 服务和任务必须全部创建成功，之后TRACK才会启动硬件节拍。 */
-    if (!speed_service_init() || !line_tracking_service_init()) {
+    if (!speed_service_init() || !line_tracking_service_init() ||
+        !attitude_service_init() || !yaw_loop_service_init()) {
         tb6612_brake();
         while (1) {}
     }
 
     BaseType_t create_ok = pdPASS;
 
-    /* 速度环优先级4高于外环3，收到通知后立即消费最新轮速目标。 */
     if (xTaskCreate(tracking_task, "TRACK", 768, NULL, 3,
                     &g_tracking_task_handle) != pdPASS) {
         create_ok = pdFAIL;
     }
     if (xTaskCreate(speed_loop_task, "SPD_LOOP", 512, NULL, 4,
                     &g_speed_loop_task_handle) != pdPASS) {
+        create_ok = pdFAIL;
+    }
+    if (xTaskCreate(attitude_task, "MPU", 512, NULL, 2,
+                    &g_attitude_task_handle) != pdPASS) {
         create_ok = pdFAIL;
     }
     if (xTaskCreate(key_task, "KEY", 192, NULL, 2, NULL) != pdPASS) {
@@ -290,15 +533,46 @@ void app_tasks_start(void)
     while (1) {}
 }
 
-/** 右编码器GPIO双边沿中断，仅更新软件正交计数。 */
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  ISR 分发
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/** 右编码器GPIO双边沿中断 + ICM20602 INT引脚。 */
 void GROUP1_IRQHandler(void)
 {
+    BaseType_t higher_priority_task_woken = pdFALSE;
+
     if (encoder_right_int_is_pending()) {
         encoder_right_irq_handler();
     }
+
+    if (icm20602_int_is_pending()) {
+        icm20602_int_clear();
+        if (g_attitude_task_handle != NULL) {
+            vTaskNotifyGiveFromISR(g_attitude_task_handle,
+                                   &higher_priority_task_woken);
+        }
+    }
+
+    portYIELD_FROM_ISR(higher_priority_task_woken);
 }
 
-/** TIMG12每10ms只通知TRACK，不在中断中采样灰度或计算PID。 */
+/** I2C0控制器中断：ICM20602异步读取完成。 */
+void I2C_0_INST_IRQHandler(void)
+{
+    BaseType_t higher_priority_task_woken = pdFALSE;
+
+    i2c0_irq_handler();
+
+    if (icm20602_async_is_complete() && g_attitude_task_handle != NULL) {
+        vTaskNotifyGiveFromISR(g_attitude_task_handle,
+                               &higher_priority_task_woken);
+    }
+
+    portYIELD_FROM_ISR(higher_priority_task_woken);
+}
+
+/** TIMG12每10ms只通知TRACK。 */
 void TIMER_0_INST_IRQHandler(void)
 {
     BaseType_t higher_priority_task_woken = pdFALSE;
@@ -310,7 +584,10 @@ void TIMER_0_INST_IRQHandler(void)
     portYIELD_FROM_ISR(higher_priority_task_woken);
 }
 
-/** RTOS栈溢出属于系统致命错误，直接硬件制动并停机。 */
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  FreeRTOS 钩子与静态分配回调
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
 void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
 {
     (void)xTask;

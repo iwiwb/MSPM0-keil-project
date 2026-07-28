@@ -134,6 +134,22 @@ bool SYSCFG_DL_SYSCTL_SYSPLL_init(void);
 
 
 
+
+/* Defines for I2C_0 */
+#define I2C_0_INST                                                          I2C0
+#define I2C_0_INST_IRQHandler                                    I2C0_IRQHandler
+#define I2C_0_INST_INT_IRQN                                        I2C0_INT_IRQn
+#define I2C_0_BUS_SPEED_HZ                                                400000
+#define GPIO_I2C_0_SDA_PORT                                                GPIOA
+#define GPIO_I2C_0_SDA_PIN                                         DL_GPIO_PIN_0
+#define GPIO_I2C_0_IOMUX_SDA                                      (IOMUX_PINCM1)
+#define GPIO_I2C_0_IOMUX_SDA_FUNC                       IOMUX_PINCM1_PF_I2C0_SDA
+#define GPIO_I2C_0_SCL_PORT                                                GPIOA
+#define GPIO_I2C_0_SCL_PIN                                         DL_GPIO_PIN_1
+#define GPIO_I2C_0_IOMUX_SCL                                      (IOMUX_PINCM2)
+#define GPIO_I2C_0_IOMUX_SCL_FUNC                       IOMUX_PINCM2_PF_I2C0_SCL
+
+
 /* Defines for UART_0 */
 #define UART_0_INST                                                        UART0
 #define UART_0_INST_FREQUENCY                                           40000000
@@ -187,6 +203,16 @@ bool SYSCFG_DL_SYSCTL_SYSPLL_init(void);
 /* Defines for PIN_KEY_DISTANCE: GPIOA.18 with pinCMx 40 on package pin 11 */
 #define GPIO_KEY_DISTANCE_PIN_KEY_DISTANCE_PIN                  (DL_GPIO_PIN_18)
 #define GPIO_KEY_DISTANCE_PIN_KEY_DISTANCE_IOMUX                 (IOMUX_PINCM40)
+/* Port definition for Pin Group GPIO_MPU6050_INT */
+#define GPIO_MPU6050_INT_PORT                                            (GPIOB)
+
+/* Defines for PIN_MPU6050_INT: GPIOB.4 with pinCMx 17 on package pin 52 */
+// pins affected by this interrupt request:["PIN_MPU6050_INT"]
+#define GPIO_MPU6050_INT_INT_IRQN                               (GPIOB_INT_IRQn)
+#define GPIO_MPU6050_INT_INT_IIDX               (DL_INTERRUPT_GROUP1_IIDX_GPIOB)
+#define GPIO_MPU6050_INT_PIN_MPU6050_INT_IIDX                (DL_GPIO_IIDX_DIO4)
+#define GPIO_MPU6050_INT_PIN_MPU6050_INT_PIN                     (DL_GPIO_PIN_4)
+#define GPIO_MPU6050_INT_PIN_MPU6050_INT_IOMUX                   (IOMUX_PINCM17)
 /* Port definition for Pin Group GPIO_GRAY_ADDRESS */
 #define GPIO_GRAY_ADDRESS_PORT                                           (GPIOB)
 
@@ -251,6 +277,7 @@ bool SYSCFG_DL_SYSCTL_SYSPLL_init(void);
 void SYSCFG_DL_PWM_TB6612_init(void);
 void SYSCFG_DL_QEI_ENCODER_LEFT_init(void);
 void SYSCFG_DL_TIMER_0_init(void);
+void SYSCFG_DL_I2C_0_init(void);
 void SYSCFG_DL_UART_0_init(void);
 void SYSCFG_DL_ADC_GRAY_init(void);
 

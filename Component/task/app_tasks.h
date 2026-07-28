@@ -42,6 +42,33 @@ typedef struct {
     bool reached;             /**< true=已经到达目标 */
 } app_line_tracking_status_t;
 
+/** 对外姿态快照。valid=false表示MPU未稳定或通信故障。 */
+typedef struct {
+    int32_t pitch_deg10;      /**< 俯仰角×10，单位0.1° */
+    int32_t roll_deg10;       /**< 横滚角×10 */
+    int32_t yaw_deg10;        /**< 偏航角×10（已减去零点偏移） */
+    bool valid;               /**< true=MPU已稳定且数据有效 */
+} app_attitude_t;
+
+/** yaw角闭环目标。角度单位均为0.1°（deg10）。 */
+typedef struct {
+    int32_t base_speed_rpm;   /**< 基准速度RPM */
+    int32_t target_yaw_deg10; /**< 目标偏航角×10，自动归一化到±180° */
+} app_yaw_target_t;
+
+/** yaw闭环状态快照。 */
+typedef struct {
+    int32_t base_speed_rpm;      /**< 当前基准速度RPM */
+    int32_t target_yaw_deg10;    /**< 当前目标偏航角×10 */
+    int32_t current_yaw_deg10;   /**< 当前实际偏航角×10 */
+    int32_t error_yaw_deg10;     /**< 控制误差×10 */
+    int32_t turn_rpm;            /**< yaw环输出差速转向量RPM */
+    bool enabled;                /**< true=yaw闭环已使能 */
+    bool settled;                /**< true=已进入到位保持区 */
+    bool speed_ff_enable;        /**< true=请求速度环启用低速前馈 */
+    bool attitude_valid;         /**< true=本控制周期姿态可用 */
+} app_yaw_status_t;
+
 /** 停止状态下设置手动左右轮目标；循迹运行时拒绝写入。 */
 bool app_tasks_set_wheel_speed_target(int32_t left_rpm, int32_t right_rpm);
 
@@ -53,6 +80,18 @@ bool app_tasks_start_line_tracking(int32_t target_counts, int32_t base_rpm);
 
 /** 读取循迹服务最近发布的状态快照。 */
 bool app_tasks_get_line_tracking_status(app_line_tracking_status_t *out);
+
+/** 读取最新姿态快照（只读peek）。 */
+bool app_tasks_get_attitude(app_attitude_t *out);
+
+/** 设置yaw闭环目标。 */
+bool app_tasks_set_yaw_target(int32_t base_speed_rpm, int32_t target_yaw_deg10);
+
+/** 等待yaw到位且两轮停止。0=非阻塞轮询。返回0=到位或超时，1=未到位。 */
+int app_tasks_wait_yaw_settled(uint32_t timeout_ms);
+
+/** 读取yaw闭环状态快照。 */
+bool app_tasks_get_yaw_status(app_yaw_status_t *out);
 
 /** 初始化服务、创建全部应用任务并启动FreeRTOS调度器。 */
 void app_tasks_start(void);

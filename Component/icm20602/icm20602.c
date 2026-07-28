@@ -1,0 +1,677 @@
+/**
+ * @file    icm20602.c
+ * @brief   ICM20602 6 轴 IMU 驱动实现 (Mahony 四元数互补滤波, 无 DMP)
+ *
+ * @note
+ *   ── 移植来源 ──
+ *   基于本仓库历史 mpu6050_soft.c (fc5a0db) 的 Mahony 解算框架改造。
+ *   ICM20602 寄存器布局与 MPU6050 高度兼容, 主要差异:
+ *     - I2C 地址: 0x69 (MPU6050 为 0x68; SA0 接高)
+ *     - WHO_AM_I: 0x12 (MPU6050 为 0x68)
+ *     - 数据寄存器 0x3B..0x48 布局完全一致 (AccXYZ + Temp2B + GyroXYZ)
+ *     - 量程寄存器位定义一致 (本驱动用 ±500°/s + ±2g)
+ *   I2C 后端复用 mspm0_i2c_write/read (硬件 I2C0, PA0/PA1)。
+ *
+ *   ── 硬件连接 ──
+ *   I2C: PA0(SDA)/PA1(SCL), I2C0 400kHz, 与原 MPU6050 共用
+ *   INT: PB4, 当前未接线; I2C 传输完成由控制器中断通知任务
+ *
+ *   ── 解算原理 (Mahony 四元数互补滤波) ──
+ *     1) 约 1kHz 异步读取 6 轴原始数据 (突发 14 字节)
+ *     2) 加速度计归一化 → 重力参考方向叉积求姿态误差
+ *     3) PI 补偿陀螺仪 → 四元数积分 → 得到 pitch/roll
+ *     4) yaw 独立积分零偏修正后的 Z 轴角速度，避免车辆线加速度耦合
+ *   yaw 无磁力计绝对参考；使用 ZRU 零速更新抑制静止漂移，运动期间
+ *   使用统一实测比例积分。该方案面向基本水平运动的两轮小车。
+ */
+
+#include "ti_msp_dl_config.h"
+#include "FreeRTOS.h"
+#include "task.h"
+
+#include <stdint.h>
+#include <math.h>
+
+#include "icm20602/icm20602.h"
+#include "common/i2c_bus.h"    /* 硬件 I2C0 底层驱动 */
+#include "common/delay.h"      /* delay_ms */
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  I2C 寄存器读写 (基于 mspm0_i2c 硬件 I2C0)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/** @brief ICM20602 7 位 I2C 从机地址 (SA0 接高 → 0x69) */
+#define ICM20602_ADDR        0x69
+
+static void icm_write_reg(uint8_t reg, uint8_t data)
+{
+    (void)i2c0_write(ICM20602_ADDR, reg, 1, &data);
+}
+
+static uint8_t icm_read_reg(uint8_t reg)
+{
+    uint8_t tmp = 0;
+    if (i2c0_read(ICM20602_ADDR, reg, 1, &tmp) != 0)
+        return 0;
+    return tmp;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  寄存器地址定义 (与 MPU6050 兼容部分直接沿用; ICM20602 独有已注明)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+#define ICM20602_SMPLRT_DIV          0x19
+#define ICM20602_CONFIG              0x1A
+#define ICM20602_GYRO_CONFIG         0x1B
+#define ICM20602_ACCEL_CONFIG        0x1C
+#define ICM20602_ACCEL_CONFIG_2      0x1D  /* ICM20602 独有: 加速度低通滤波 */
+#define ICM20602_FIFO_EN             0x23
+#define ICM20602_INT_PIN_CFG         0x37
+#define ICM20602_INT_ENABLE          0x38
+#define ICM20602_INT_STATUS          0x3A
+#define ICM20602_ACCEL_XOUT_H        0x3B
+#define ICM20602_ACCEL_XOUT_L        0x3C
+#define ICM20602_ACCEL_YOUT_H        0x3D
+#define ICM20602_ACCEL_YOUT_L        0x3E
+#define ICM20602_ACCEL_ZOUT_H        0x3F
+#define ICM20602_ACCEL_ZOUT_L        0x40
+#define ICM20602_TEMP_OUT_H          0x41
+#define ICM20602_TEMP_OUT_L          0x42
+#define ICM20602_GYRO_XOUT_H         0x43
+#define ICM20602_GYRO_XOUT_L         0x44
+#define ICM20602_GYRO_YOUT_H         0x45
+#define ICM20602_GYRO_YOUT_L         0x46
+#define ICM20602_GYRO_ZOUT_H         0x47
+#define ICM20602_GYRO_ZOUT_L         0x48
+#define ICM20602_USER_CTRL           0x6A
+#define ICM20602_PWR_MGMT_1          0x6B
+#define ICM20602_PWR_MGMT_2          0x6C
+#define ICM20602_WHO_AM_I            0x75
+
+/** WHO_AM_I: 标准 ICM20602 为 0x12；当前兼容芯片实测为 0x2E。 */
+#define ICM20602_WHO_AM_I_VAL_STANDARD  0x12
+#define ICM20602_WHO_AM_I_VAL_COMPAT    0x2E
+
+/* INT_PIN_CFG 位 */
+#define BIT_ACTL                    0x80  /* 中断低有效 */
+/* INT_ENABLE 位 */
+#define BIT_DATA_RDY_EN             0x01  /* 数据就绪中断 */
+
+/* 滤波器带宽 (CONFIG 寄存器 DLPF_CFG) */
+typedef enum {
+    Band_250Hz = 0x00, Band_184Hz, Band_92Hz, Band_41Hz,
+    Band_20Hz, Band_10Hz, Band_5Hz, Band_360Hz
+} filter_t;
+
+/* 陀螺仪量程 (GYRO_CONFIG bit[4:3]) */
+typedef enum {
+    gyro_250  = 0x00, gyro_500  = 0x08,
+    gyro_1000 = 0x10, gyro_2000 = 0x18
+} gyro_config_t;
+
+/* 加速度计量程 (ACCEL_CONFIG bit[4:3]) */
+typedef enum {
+    acc_2g  = 0x00, acc_4g  = 0x08,
+    acc_8g  = 0x10, acc_16g = 0x18
+} accel_config_t;
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  模块状态
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/** @brief 初始化完成标志 (0=未就绪, 1=就绪) */
+static int g_icm20602_ready = 0;
+
+/** @brief 三轴陀螺仪零漂 (启动时 256 次均值 + 运行时 ZRU 块平均) */
+static float gyro_zero_x = 0.0f;
+static float gyro_zero_y = 0.0f;
+static float gyro_zero_z = 0.0f;
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  Mahony 四元数解算内部状态 (静态, 跨调用保持)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+static float q_w = 1.0f, q_x = 0.0f, q_y = 0.0f, q_z = 0.0f;
+static float m_integralFBx = 0.0f, m_integralFBy = 0.0f, m_integralFBz = 0.0f;
+static float m_last_acc_mag = 1.0f;   /* 上次加速度幅值 (g), 用于静止检测 */
+static uint16_t m_stable_count = 0;    /* 静止稳定计数 */
+static float m_quiet_sum_x = 0.0f;    /* 100ms 窗口内校准后三轴和 (LSB) */
+static float m_quiet_sum_y = 0.0f;
+static float m_quiet_sum_z = 0.0f;
+static uint16_t m_quiet_count = 0;
+static uint8_t m_motion_windows = 0;   /* 连续运动窗口计数（退出迟滞） */
+static uint8_t m_acc_motion_count = 0; /* 连续加速度异常帧计数 */
+static bool m_zru_still = false;       /* 去抖后静止状态 */
+static int32_t m_zru_sum_x = 0;        /* ZRU 静止原始三轴累计 */
+static int32_t m_zru_sum_y = 0;
+static int32_t m_zru_sum_z = 0;
+static uint16_t m_zru_count = 0;       /* ZRU 累计样本数 */
+static float m_direct_yaw_deg = 0.0f;  /* 水平车 yaw：仅积分零偏修正后的 Z 轴 */
+
+/** @brief 1kHz 默认积分步长；仅首次调用或时间戳异常时使用。 */
+#define MAHONY_DT_DEFAULT  0.001f
+
+/** @brief 上次单调 cycle 时间戳；FreeRTOS tick + SysTick->VAL 组合。 */
+static uint32_t m_last_cycle_stamp = 0;
+
+/**
+ * @brief 陀螺量程与实车标定参数。
+ * @note  ±250°/s 模式实测峰值达到 32511 LSB，存在削顶；切换到 ±500°/s。
+ *        旧正负独立系数会把转动用时零偏混入方向比例，改为统一比例。
+ *        8轮长测（约2880°累计转动）物理零点误差验证在 ±2°内。
+ */
+#define GYRO_LSB_PER_DPS     65.5f
+#define GYRO_SCALE_RAD       ((1.0f / GYRO_LSB_PER_DPS) * 0.01745329252f)
+#define GYRO_SCALE_Z         (GYRO_SCALE_RAD * 1.004781f)
+
+/** @brief 加速度归一化系数: ±2g → 1/16384 g/LSB */
+#define ACC_SCALE_2G     (1.0f / 16384.0f)
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  INT 引脚宏 (复用 SysConfig 中 GPIO_MPU6050_INT 配置, 引脚命名未改)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+#if defined(GPIO_MPU6050_INT_PIN_MPU6050_INT_PIN)
+#define ICM_INT_PORT    GPIO_MPU6050_INT_PORT
+#define ICM_INT_PIN     GPIO_MPU6050_INT_PIN_MPU6050_INT_PIN
+#define ICM_INT_IIDX    GPIO_MPU6050_INT_PIN_MPU6050_INT_IIDX
+#define ICM_INT_IRQN    GPIO_MPU6050_INT_INT_IRQN
+#elif defined(GPIO_MPU6050_INT_PIN)
+#define ICM_INT_PORT    GPIO_MPU6050_INT_PORT
+#define ICM_INT_PIN     GPIO_MPU6050_INT_PIN
+#define ICM_INT_IIDX    GPIO_MPU6050_INT_IIDX
+#define ICM_INT_IRQN    GPIO_MPU6050_INT_IRQN
+#else
+#error "MPU6050 INT SysConfig macros not found. Check main.syscfg GPIO_MPU6050_INT pin configuration."
+#endif
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  寄存器初始化
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/**
+ * @brief ICM20602 寄存器配置
+ *
+ * 配置:
+ *   - 复位 + 唤醒
+ *   - 采样率 1kHz (SMPLRT_DIV=0)
+ *   - 陀螺低通 92Hz (CONFIG=Band_92Hz)
+ *   - 加速度低通 92Hz (ACCEL_CONFIG_2=Band_92Hz)
+ *   - 陀螺 ±500°/s, 加速度 ±2g
+ *   - FIFO 关闭
+ *   - INT 引脚: 低有效 50us 脉冲 (INT_PIN_CFG=0x80), 兼容下降沿
+ *   - Data_Ready 中断使能 (INT_ENABLE=0x01); 当前未接 INT, 仅配置寄存器
+ *   - 时钟源: X 轴陀螺 PLL (PWR_MGMT_1=0x01)
+ */
+static void icm_register_init(void)
+{
+    uint8_t smplrt_div;
+
+    icm_write_reg(ICM20602_PWR_MGMT_1, 0x80);  /* 复位 */
+    delay_ms(100);
+    icm_write_reg(ICM20602_PWR_MGMT_1, 0x00);  /* 唤醒 */
+    delay_ms(10);
+
+    /* 采样率: DLPF 使能后内部采样 1kHz, SMPLRT_DIV = 1kHz/rate - 1 */
+    smplrt_div = (uint8_t)(1000 / 1000 - 1);   /* 1kHz → 0 (传感器最大输出) */
+    icm_write_reg(ICM20602_SMPLRT_DIV, smplrt_div);
+
+    /* DLPF: 1kHz 下用 92Hz (Band_92Hz), 滤波延迟小, 适合高速解算。
+     * 旧 100Hz 用 5Hz; 1kHz 若仍用 5Hz 会严重滞后。 */
+    icm_write_reg(ICM20602_CONFIG,         Band_92Hz);   /* 陀螺 DLPF 92Hz */
+    icm_write_reg(ICM20602_GYRO_CONFIG,    gyro_500);    /* ±500°/s，避免原地旋转削顶 */
+    icm_write_reg(ICM20602_ACCEL_CONFIG,   acc_2g);      /* ±2g */
+    icm_write_reg(ICM20602_ACCEL_CONFIG_2, Band_92Hz);   /* 加速度 DLPF 92Hz */
+    icm_write_reg(ICM20602_FIFO_EN,        0x00);         /* 关 FIFO */
+
+    /* INT 引脚: 低有效, 推挽, 50us 脉冲 (不锁存) → 下降沿触发。
+     * 当前未接 INT 脚, 仅配置寄存器; 轮询模式下不依赖此中断。 */
+    icm_write_reg(ICM20602_INT_PIN_CFG, BIT_ACTL);        /* 0x80 */
+    icm_write_reg(ICM20602_INT_ENABLE,  BIT_DATA_RDY_EN); /* 0x01 */
+
+    icm_write_reg(ICM20602_USER_CTRL,   0x00);            /* 关 FIFO/I2C主 */
+    icm_write_reg(ICM20602_PWR_MGMT_1,   0x01);           /* X 轴陀螺 PLL */
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  三轴陀螺软校准
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/**
+ * @brief 静止时采样 256 次三轴陀螺，取均值作为零点
+ * @note  采样间隔 10ms，总耗时约 2.5s。需保持模块静止。
+ *        运行时由 ZRU 每 1000 个静止样本重新块平均三轴零偏。
+ */
+static void icm_soft_calibrate_gyro(void)
+{
+    const uint16_t calibration_samples = 256;
+    uint8_t data[6];
+    float gx_sum = 0.0f, gy_sum = 0.0f, gz_sum = 0.0f;
+    uint16_t valid_samples = 0;
+
+    for (uint16_t i = 0; i < calibration_samples; i++) {
+        if (i2c0_read(ICM20602_ADDR, ICM20602_GYRO_XOUT_H, 6, data) == 0) {
+            int16_t gx_raw = ((int16_t)data[0] << 8) | data[1];
+            int16_t gy_raw = ((int16_t)data[2] << 8) | data[3];
+            int16_t gz_raw = ((int16_t)data[4] << 8) | data[5];
+            gx_sum += (float)gx_raw;
+            gy_sum += (float)gy_raw;
+            gz_sum += (float)gz_raw;
+            valid_samples++;
+        }
+        delay_ms(10);
+    }
+
+    if (valid_samples > 0U) {
+        gyro_zero_x = gx_sum / (float)valid_samples;
+        gyro_zero_y = gy_sum / (float)valid_samples;
+        gyro_zero_z = gz_sum / (float)valid_samples;
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  Mahony 四元数解算
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/**
+ * @brief 读取 6 轴原始数据 + Mahony 四元数解算 → 更新内部 pitch/roll/yaw
+ *
+ * 数据来源: 从 0x3B 突发读 14 字节 (AccX/Y/Z + 温度2B + GyroX/Y/Z)
+ * 算法: 标准 Mahony 互补滤波 + ZRU 静止零角速度更新
+ *
+ * @param  buf  14 字节原始数据 (0x3B..0x48: AccXYZ + Temp + GyroXYZ)
+ * @param  out  姿态输出 (°)
+ * @return 0=成功
+ */
+static float wrap_angle_deg(float angle)
+{
+    while (angle > 180.0f) angle -= 360.0f;
+    while (angle < -180.0f) angle += 360.0f;
+    return angle;
+}
+
+static int icm_mahony_solve(const uint8_t buf[14], icm_attitude_t *out)
+{
+    int16_t acc_x, acc_y, acc_z;
+    int16_t gyr_x, gyr_y, gyr_z;
+    float ax, ay, az, gx, gy, gz;
+    float base_gz;
+    float recipNorm;
+    float qDot1, qDot2, qDot3, qDot4;
+    float twoKp, twoKi;
+    float halfex = 0.0f, halfey = 0.0f, halfez = 0.0f;
+    float dt;
+    bool is_still = false;
+
+    acc_x = ((int16_t)buf[0]  << 8) | buf[1];
+    acc_y = ((int16_t)buf[2]  << 8) | buf[3];
+    acc_z = ((int16_t)buf[4]  << 8) | buf[5];
+    /* buf[6..7] = 温度, 跳过 */
+    gyr_x = ((int16_t)buf[8]  << 8) | buf[9];
+    gyr_y = ((int16_t)buf[10] << 8) | buf[11];
+    gyr_z = ((int16_t)buf[12] << 8) | buf[13];
+
+    /* ── 计算真实 dt (s) ──
+     * 仅读 SysTick->VAL 无法判断跨过几个 1ms reload；旧实现偶发把周期误判。
+     * 组合 FreeRTOS tick 与 SysTick->VAL 得到单调 cycle 时间戳。 */
+    TickType_t tick_a, tick_b;
+    uint32_t systick_val;
+    do {
+        tick_a = xTaskGetTickCount();
+        systick_val = SysTick->VAL;
+        tick_b = xTaskGetTickCount();
+    } while (tick_a != tick_b);
+
+    uint32_t cycles_per_tick = SysTick->LOAD + 1U;
+    uint32_t cycle_stamp = (uint32_t)tick_a * cycles_per_tick +
+                           (cycles_per_tick - 1U - systick_val);
+    if (m_last_cycle_stamp == 0U) {
+        dt = MAHONY_DT_DEFAULT;
+    } else {
+        uint32_t delta_cycles = cycle_stamp - m_last_cycle_stamp;
+        dt = (float)delta_cycles / (float)CPUCLK_FREQ;
+        if (dt < 0.0002f || dt > 0.005f) {
+            dt = MAHONY_DT_DEFAULT;
+        }
+    }
+    m_last_cycle_stamp = cycle_stamp;
+
+    /* ── 单位换算 ──
+     * 加速度: LSB / 16384 → g (±2g 量程)
+     * 陀螺:   LSB / 65.5 × π/180 → rad/s (±500°/s) */
+    ax = (float)acc_x * ACC_SCALE_2G;
+    ay = (float)acc_y * ACC_SCALE_2G;
+    az = (float)acc_z * ACC_SCALE_2G;
+    /* 保留三轴零偏的小数部分；Z 轴使用正反方向统一比例。 */
+    float corrected_gz_lsb = (float)gyr_z - gyro_zero_z;
+    gx = ((float)gyr_x - gyro_zero_x) * GYRO_SCALE_RAD;
+    gy = ((float)gyr_y - gyro_zero_y) * GYRO_SCALE_RAD;
+    gz = corrected_gz_lsb * GYRO_SCALE_Z;
+    base_gz = gz;
+
+    /* ── 动态 Kp/Ki: 剧烈运动 (|a|>1.2g) 时增大增益 ── */
+    {
+        float absAcc = sqrtf(ax * ax + ay * ay + az * az);
+        if (absAcc > 1.2f) {
+            twoKp = 30.0f;
+            twoKi = 0.1f;
+        } else {
+            twoKp = 20.0f;
+            twoKi = 0.05f;
+        }
+    }
+
+    /* ── ZRU: 三轴静止零角速度更新 ──
+     * 用 100ms 三轴窗口均值区分噪声与真实慢转动。三维运动时任一轴
+     * 超过 2°/s 立即退出；静止时三轴角速度归零并块平均更新零偏。 */
+    {
+        const float ACC_MAG_THRESHOLD = 0.05f;
+        const float ACC_DZ_THRESHOLD  = 0.03f;
+        const float GYRO_SPIKE_LSB    = 2.0f * GYRO_LSB_PER_DPS;
+        const float QUIET_ENTER_DPS   = 0.10f;
+        const float QUIET_EXIT_DPS    = 0.20f;
+        const uint16_t QUIET_WINDOW   = 100;
+        const uint16_t ZRU_BLOCK_SAMPLES = 1000;
+
+        float acc_mag = sqrtf(ax * ax + ay * ay + az * az);
+        float acc_mag_dz = fabsf(acc_mag - m_last_acc_mag);
+        float corrected_gx_lsb = (float)gyr_x - gyro_zero_x;
+        float corrected_gy_lsb = (float)gyr_y - gyro_zero_y;
+        m_last_acc_mag = acc_mag;
+
+        bool accel_still = (fabsf(acc_mag - 1.0f) < ACC_MAG_THRESHOLD) &&
+                           (acc_mag_dz < ACC_DZ_THRESHOLD);
+        bool gyro_spike = fabsf(corrected_gx_lsb) > GYRO_SPIKE_LSB ||
+                          fabsf(corrected_gy_lsb) > GYRO_SPIKE_LSB ||
+                          fabsf(corrected_gz_lsb) > GYRO_SPIKE_LSB;
+
+        if (gyro_spike) {
+            m_zru_still = false;
+            m_motion_windows = 0;
+            m_quiet_sum_x = 0.0f;
+            m_quiet_sum_y = 0.0f;
+            m_quiet_sum_z = 0.0f;
+            m_quiet_count = 0;
+        } else if (!accel_still) {
+            if (m_acc_motion_count < 20U) m_acc_motion_count++;
+            if (m_acc_motion_count >= 20U) m_zru_still = false;
+            m_quiet_sum_x = 0.0f;
+            m_quiet_sum_y = 0.0f;
+            m_quiet_sum_z = 0.0f;
+            m_quiet_count = 0;
+        } else {
+            m_acc_motion_count = 0;
+            m_quiet_sum_x += corrected_gx_lsb;
+            m_quiet_sum_y += corrected_gy_lsb;
+            m_quiet_sum_z += corrected_gz_lsb;
+            m_quiet_count++;
+            if (m_quiet_count >= QUIET_WINDOW) {
+                float inv = 1.0f / ((float)m_quiet_count * GYRO_LSB_PER_DPS);
+                float mean_x = m_quiet_sum_x * inv;
+                float mean_y = m_quiet_sum_y * inv;
+                float mean_z = m_quiet_sum_z * inv;
+                float mean_norm = sqrtf(mean_x * mean_x + mean_y * mean_y +
+                                        mean_z * mean_z);
+                if (!m_zru_still) {
+                    if (mean_norm < QUIET_ENTER_DPS) {
+                        m_zru_still = true;
+                        m_motion_windows = 0;
+                    }
+                } else if (mean_norm > QUIET_EXIT_DPS) {
+                    if (++m_motion_windows >= 2U) {
+                        m_zru_still = false;
+                        m_motion_windows = 0;
+                    }
+                } else {
+                    m_motion_windows = 0;
+                }
+                m_quiet_sum_x = 0.0f;
+                m_quiet_sum_y = 0.0f;
+                m_quiet_sum_z = 0.0f;
+                m_quiet_count = 0;
+            }
+        }
+
+        is_still = m_zru_still;
+        if (is_still) {
+            if (m_stable_count < 60000U) m_stable_count++;
+            if (accel_still) {
+                m_zru_sum_x += gyr_x;
+                m_zru_sum_y += gyr_y;
+                m_zru_sum_z += gyr_z;
+                m_zru_count++;
+                if (m_zru_count >= ZRU_BLOCK_SAMPLES) {
+                    gyro_zero_x = (float)m_zru_sum_x / (float)m_zru_count;
+                    gyro_zero_y = (float)m_zru_sum_y / (float)m_zru_count;
+                    gyro_zero_z = (float)m_zru_sum_z / (float)m_zru_count;
+                    m_zru_sum_x = 0;
+                    m_zru_sum_y = 0;
+                    m_zru_sum_z = 0;
+                    m_zru_count = 0;
+                }
+            }
+            gx = 0.0f;
+            gy = 0.0f;
+            gz = 0.0f;
+        } else {
+            m_stable_count = 0;
+            m_zru_sum_x = 0;
+            m_zru_sum_y = 0;
+            m_zru_sum_z = 0;
+            m_zru_count = 0;
+        }
+    }
+
+    /* yaw 与 Mahony 四元数解耦：小车运动时只积分零偏修正后的 body-Z，
+     * ZRU 确认静止后停止积分。这样线加速度只影响 roll/pitch，不再改写 yaw。 */
+    if (!is_still) {
+        m_direct_yaw_deg = wrap_angle_deg(
+            m_direct_yaw_deg + base_gz * dt * 57.29578f);
+    }
+
+    /* ── 加速度归一化 ── */
+    recipNorm = 1.0f / sqrtf(ax * ax + ay * ay + az * az);
+    if (isnan(recipNorm) || isinf(recipNorm) || recipNorm == 0.0f) {
+        recipNorm = 1.0f;
+        ax = 0.0f; ay = 0.0f; az = 1.0f;
+    }
+    ax *= recipNorm;
+    ay *= recipNorm;
+    az *= recipNorm;
+
+    /* ── 重力参考方向 (当前四元数预测) + 误差叉积 + PI 补偿 ── */
+    {
+        float q0q0 = q_w * q_w;
+        float q0q1 = q_w * q_x;
+        float q0q2 = q_w * q_y;
+        float q1q3 = q_x * q_z;
+        float q2q3 = q_y * q_z;
+        float q3q3 = q_z * q_z;
+
+        float halfvx = q1q3 - q0q2;
+        float halfvy = q0q1 + q2q3;
+        float halfvz = q0q0 - 0.5f + q3q3;
+
+        halfex = (ay * halfvz - az * halfvy);
+        halfey = (az * halfvx - ax * halfvz);
+        halfez = (ax * halfvy - ay * halfvx);
+
+        if (twoKi > 0.0f) {
+            m_integralFBx += twoKi * halfex * dt;
+            m_integralFBy += twoKi * halfey * dt;
+            m_integralFBz += twoKi * halfez * dt;
+            gx += m_integralFBx;
+            gy += m_integralFBy;
+            gz += m_integralFBz;
+        } else {
+            m_integralFBx = 0.0f;
+            m_integralFBy = 0.0f;
+            m_integralFBz = 0.0f;
+        }
+        /* 完整三轴反馈仅用于四元数重力对齐（roll/pitch）；
+         * 对外 yaw 已与该反馈解耦。 */
+        gx += twoKp * halfex;
+        gy += twoKp * halfey;
+        gz += twoKp * halfez;
+    }
+
+    /* ── 标准 Mahony：用完成 PI 反馈后的角速度计算四元数微分 ──
+     * 旧实现先算 qDot，随后修改 gx/gy/gz 却未重算，同时又把未乘增益的
+     * half-error 直接加到 qDot，会把加速度误差持续注入 yaw。 */
+    qDot1 = 0.5f * (-q_x * gx - q_y * gy - q_z * gz);
+    qDot2 = 0.5f * ( q_w * gx + q_y * gz - q_z * gy);
+    qDot3 = 0.5f * ( q_w * gy - q_x * gz + q_z * gx);
+    qDot4 = 0.5f * ( q_w * gz + q_x * gy - q_y * gx);
+
+    /* ── 四元数积分 ──
+     * 三轴零漂由启动 256 次均值 + 运行时 ZRU 块平均和零速约束抑制。 */
+    q_w += qDot1 * dt;
+    q_x += qDot2 * dt;
+    q_y += qDot3 * dt;
+    q_z += qDot4 * dt;
+
+    /* ── 归一化四元数 ── */
+    recipNorm = 1.0f / sqrtf(q_w * q_w + q_x * q_x + q_y * q_y + q_z * q_z);
+    if (isnan(recipNorm) || isinf(recipNorm)) {
+        q_w = 1.0f; q_x = 0.0f; q_y = 0.0f; q_z = 0.0f;
+        recipNorm = 1.0f;
+    }
+    q_w *= recipNorm;
+    q_x *= recipNorm;
+    q_y *= recipNorm;
+    q_z *= recipNorm;
+
+    /* 四元数只负责 roll/pitch；yaw 使用独立 Z 轴积分。 */
+    out->roll  = atan2f(2.0f * (q_w * q_x + q_y * q_z),
+                        1.0f - 2.0f * (q_x * q_x + q_y * q_y)) * 57.29578f;
+    out->pitch = asinf(2.0f * (q_w * q_y - q_z * q_x)) * 57.29578f;
+    out->yaw = m_direct_yaw_deg;
+
+    return 0;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  公开接口
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/**
+ * @brief  初始化 ICM20602 (寄存器配置 + 三轴陀螺软校准)
+ * @return 0=成功, -1=I2C 通信异常, -2=WHO_AM_I 不匹配
+ *
+ * @note   流程:
+ *         1) I2C 总线初始化 + 死锁恢复
+ *         2) 寄存器配置 (采样率 1kHz, 量程 ±500°/s + ±2g)
+ *         3) WHO_AM_I 校验 (期望 0x12)
+ *         4) 三轴陀螺软校准 (256×10ms ≈ 2.56s)
+ *         5) 清 INT 状态残留, 标记就绪
+ *
+ *         初始化时间: 约2.9s（含复位等待和2.56s软校准）
+ */
+int icm20602_init(void)
+{
+    uint8_t whoami;
+
+    g_icm20602_ready = 0;
+
+    /* ── I2C 总线初始化 + 死锁恢复 ── */
+    i2c0_init();
+    if (!DL_GPIO_readPins(GPIOA, DL_GPIO_PIN_0)) {
+        i2c0_sda_unlock();
+    }
+
+    /* ── 寄存器配置 ── */
+    icm_register_init();
+
+    /* ── 校验通信 ──
+     * 0x12 为标准 ICM20602；当前模块经 DAP 验证为 0x2E，且量程、采样率、
+     * 电源管理寄存器均可正确回读，因此作为寄存器兼容器件接受。 */
+    whoami = icm_read_reg(ICM20602_WHO_AM_I);
+    if (whoami != ICM20602_WHO_AM_I_VAL_STANDARD &&
+        whoami != ICM20602_WHO_AM_I_VAL_COMPAT) {
+        return -2;
+    }
+
+    /* ── 三轴陀螺软校准 ── */
+    icm_soft_calibrate_gyro();
+
+    /* ── 清 INT 状态残留 ── */
+    (void)icm_read_reg(ICM20602_INT_STATUS);
+
+    g_icm20602_ready = 1;
+    return 0;
+}
+
+int icm20602_is_ready(void)
+{
+    return g_icm20602_ready;
+}
+
+int icm20602_get_attitude(icm_attitude_t *out)
+{
+    uint8_t buf[14];
+
+    if (out == NULL) {
+        return -1;
+    }
+    if (!g_icm20602_ready) {
+        return -2;
+    }
+    if (i2c0_read(ICM20602_ADDR, ICM20602_ACCEL_XOUT_H, 14, buf) != 0) {
+        return -1;
+    }
+    return icm_mahony_solve(buf, out);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  异步读取 (1kHz 高频, I2C 中断驱动)
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+static uint8_t g_async_buf[14];   /* 异步读接收缓冲区 (模块持有) */
+
+int icm20602_async_start(void)
+{
+    if (!g_icm20602_ready) {
+        return -1;
+    }
+    return i2c0_read_async(ICM20602_ADDR, ICM20602_ACCEL_XOUT_H, 14, g_async_buf);
+}
+
+bool icm20602_async_is_complete(void)
+{
+    return (i2c0_async_get_status() == I2C0_ASYNC_RX_COMPLETE);
+}
+
+int icm20602_async_finish(icm_attitude_t *out)
+{
+    if (out == NULL) {
+        return -1;
+    }
+    if (i2c0_async_get_status() != I2C0_ASYNC_RX_COMPLETE) {
+        return -1;   /* 未完成或出错 */
+    }
+    /* 复位异步状态为 IDLE, 允许下一次启动 */
+    return icm_mahony_solve(g_async_buf, out);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  中断接口
+ *  ── ICM20602 INT 引脚 (PB4): 保留框架, 当前未接线 ──
+ *  ── I2C0 控制器中断: 异步读取完成通知, 1kHz 模式必需 ──
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+void icm20602_int_enable(void)
+{
+    /* ICM20602 INT 引脚 (PB4) 中断: 保留框架, 当前未接线。
+     * I2C0 控制器中断 (异步读) 改由 attitude_task 在 icm20602_init() 后
+     * 调用 i2c0_enable_int() 使能, 避免 i2c0_init() 的 reset 清零 IMASK。 */
+    NVIC_ClearPendingIRQ(ICM_INT_IRQN);
+    NVIC_SetPriority(ICM_INT_IRQN, 3);
+    NVIC_EnableIRQ(ICM_INT_IRQN);
+}
+
+int icm20602_int_is_pending(void)
+{
+    return (DL_GPIO_getPendingInterrupt(ICM_INT_PORT) == ICM_INT_IIDX);
+}
+
+void icm20602_int_clear(void)
+{
+    DL_GPIO_clearInterruptStatus(ICM_INT_PORT, ICM_INT_PIN);
+}
