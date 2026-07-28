@@ -16,7 +16,7 @@
  *          - 目标斜坡（160 个 0.1°/50ms = 320°/s）避免目标瞬跳；
  *          - 动态限幅：误差越大允许越大的转向速度，但不低于最小修正值；
  *          - 死区外给明确最小修正，避免低于静摩擦力的"小碎步"；
- *          - 默认关闭硬清零式接近制动，用连续 D 阻尼维持平顺靠近；
+ *          - 禁用硬清零式接近制动，用连续 D 阻尼维持平顺靠近；
  *          - 到位锁存（进入死区后保持）+ 重捕获确认（连续 2 周期超阈值才重新修正），
  *            过滤 MPU 噪声与机械回弹导致的反复进/出死区。
  */
@@ -180,12 +180,12 @@ static int32_t yaw_target_ramp_step(int32_t current_deg10,
 static int32_t yaw_recover_turn_for_error(int32_t abs_err_deg10,
                                           int32_t deadband_deg10,
                                           int32_t zone_deg10,
-                                          int32_t min_turn_rpm,
-                                          int32_t max_turn)
+                                          int32_t min_turn_rpm)
 {
     if (min_turn_rpm <= 0 || abs_err_deg10 <= deadband_deg10) {
         return 0;
     }
+    int32_t max_turn = YAW_RECOVER_MAX_TURN_RPM;
     if (zone_deg10 <= deadband_deg10 || abs_err_deg10 >= zone_deg10) {
         return max_turn;
     }
@@ -197,43 +197,15 @@ static int32_t yaw_recover_turn_for_error(int32_t abs_err_deg10,
 }
 
 
-void yaw_control_get_default_config(yaw_control_config_t *config)
-{
-    if (config == 0) {
-        return;
-    }
-
-    config->kp_milli = YAW_PID_DEFAULT_KP_MILLI;
-    config->ki_milli = YAW_PID_DEFAULT_KI_MILLI;
-    config->kd_milli = YAW_PID_DEFAULT_KD_MILLI;
-    config->output_limit_rpm = YAW_PID_OUTPUT_LIMIT_RPM;
-    config->dynamic_cap_base_rpm = YAW_DYNAMIC_CAP_BASE_RPM;
-    config->dynamic_cap_err_div = YAW_DYNAMIC_CAP_ERR_DIV;
-    config->min_turn_rpm = YAW_MIN_TURN_RPM;
-    config->deadband_deg10 = YAW_DEADBAND_DEG10;
-    config->reacquire_deg10 = YAW_REACQUIRE_DEG10;
-    config->reacquire_confirm_count = YAW_REACQUIRE_CONFIRM_COUNT;
-    config->integral_zone_deg10 = YAW_INTEGRAL_ZONE_DEG10;
-    config->integral_limit_rpm = YAW_INTEGRAL_LIMIT_RPM;
-    config->min_turn_zone_deg10 = YAW_MIN_TURN_ZONE_DEG10;
-    config->recover_max_turn_rpm = YAW_RECOVER_MAX_TURN_RPM;
-    config->target_ramp_step_deg10 = YAW_TARGET_RAMP_STEP_DEG10;
-    config->approach_brake_zone_deg10 = YAW_APPROACH_BRAKE_ZONE_DEG10;
-    config->approach_derr_deg10 = YAW_APPROACH_DERR_DEG10;
-    config->approach_brake_enable = YAW_APPROACH_BRAKE_ENABLE;
-}
-
 void yaw_control_init(yaw_control_t *control)
 {
     if (control == 0) {
         return;
     }
-
-    yaw_control_get_default_config(&control->config);
-    pid_pos_init(&control->pid, control->config.kp_milli,
-                 control->config.ki_milli, control->config.kd_milli,
-                 -control->config.output_limit_rpm,
-                 control->config.output_limit_rpm);
+    /* 初始化位置式 PID，装入默认 Kp/Ki/Kd 和输出限幅 */
+    pid_pos_init(&control->pid, YAW_PID_DEFAULT_KP_MILLI,
+                 YAW_PID_DEFAULT_KI_MILLI, YAW_PID_DEFAULT_KD_MILLI,
+                 -YAW_PID_OUTPUT_LIMIT_RPM, YAW_PID_OUTPUT_LIMIT_RPM);
     control->control_target_deg10 = 0;
     control->control_target_initialized = false;
     control->settled_latch = false;
@@ -251,58 +223,6 @@ void yaw_control_reset(yaw_control_t *control)
     control->reacquire_count = 0;
 }
 
-void yaw_control_set_config(yaw_control_t *control,
-                            const yaw_control_config_t *config)
-{
-    if (control == 0 || config == 0) {
-        return;
-    }
-
-    yaw_control_config_t value = *config;
-    if (value.output_limit_rpm < 0) value.output_limit_rpm = -value.output_limit_rpm;
-    if (value.output_limit_rpm == 0) value.output_limit_rpm = 1;
-    if (value.dynamic_cap_base_rpm < 0) value.dynamic_cap_base_rpm = -value.dynamic_cap_base_rpm;
-    if (value.dynamic_cap_err_div <= 0) value.dynamic_cap_err_div = 1;
-    if (value.min_turn_rpm < 0) value.min_turn_rpm = -value.min_turn_rpm;
-    if (value.deadband_deg10 < 0) value.deadband_deg10 = -value.deadband_deg10;
-    if (value.reacquire_deg10 < 0) value.reacquire_deg10 = -value.reacquire_deg10;
-    if (value.reacquire_deg10 < value.deadband_deg10) {
-        value.reacquire_deg10 = value.deadband_deg10;
-    }
-    if (value.reacquire_confirm_count == 0U) value.reacquire_confirm_count = 1U;
-    if (value.integral_zone_deg10 < 0) value.integral_zone_deg10 = -value.integral_zone_deg10;
-    if (value.integral_limit_rpm < 0) value.integral_limit_rpm = -value.integral_limit_rpm;
-    if (value.min_turn_zone_deg10 < 0) value.min_turn_zone_deg10 = -value.min_turn_zone_deg10;
-    if (value.recover_max_turn_rpm < 0) value.recover_max_turn_rpm = -value.recover_max_turn_rpm;
-    if (value.target_ramp_step_deg10 < 0) value.target_ramp_step_deg10 = -value.target_ramp_step_deg10;
-    if (value.approach_brake_zone_deg10 < 0) {
-        value.approach_brake_zone_deg10 = -value.approach_brake_zone_deg10;
-    }
-    if (value.approach_derr_deg10 < 0) value.approach_derr_deg10 = -value.approach_derr_deg10;
-    if (value.min_turn_rpm > value.output_limit_rpm) value.min_turn_rpm = value.output_limit_rpm;
-    if (value.recover_max_turn_rpm < value.min_turn_rpm) {
-        value.recover_max_turn_rpm = value.min_turn_rpm;
-    }
-    if (value.recover_max_turn_rpm > value.output_limit_rpm) {
-        value.recover_max_turn_rpm = value.output_limit_rpm;
-    }
-
-    control->config = value;
-    pid_pos_set_gain(&control->pid, value.kp_milli, value.ki_milli,
-                     value.kd_milli);
-    pid_pos_set_output_limit(&control->pid, -value.output_limit_rpm,
-                             value.output_limit_rpm);
-    yaw_control_reset(control);
-}
-
-void yaw_control_get_config(const yaw_control_t *control,
-                            yaw_control_config_t *config)
-{
-    if (control != 0 && config != 0) {
-        *config = control->config;
-    }
-}
-
 
 /**
  * @brief  yaw PID 计算主体（约 90 行核心逻辑）。
@@ -311,8 +231,8 @@ void yaw_control_get_config(const yaw_control_t *control,
  *         1. 死区判断：误差在 1.2° 内不输出（pid_reset）
  *         2. 接近检测：误差方向与微分方向相反且变化足够快，标记 approaching_fast
  *         3. 积分分离：12° 内才积分，否则衰减一半；接近制动时额外衰减一半
- *         4. 动态限幅：限幅值 = 18 + 误差/14，但不低于最小修正
- *         5. 接近制动：快速靠近且在 12° 内时清零输出
+ *         4. 动态限幅：限幅值 = 16 + 误差/16，但不低于最小修正
+ *         5. 接近制动：保留为可选策略，生产默认关闭硬清零
  *         6. 静态补偿恢复曲线：输出过小时，用恢复曲线替代 PID 输出
  *
  * @param  pid                  位置式 PID 实例指针
@@ -322,38 +242,28 @@ void yaw_control_get_config(const yaw_control_t *control,
  * @param  approaching_close_out [out] true=接近目标且误差在制动区内
  * @return 转向量 turn_rpm (RPM)
  */
-static int32_t yaw_pid_compute_turn(yaw_control_t *control,
+static int32_t yaw_pid_compute_turn(pid_pos_t *pid,
                                     int32_t err_deg10,
                                     bool allow_static_boost,
                                     int32_t *derr_out,
-                                    int32_t *dynamic_limit_out,
-                                    bool *approaching_close_out,
-                                    bool *static_boost_out)
+                                    bool *approaching_close_out)
 {
     /* 清零输出参数 */
     if (derr_out != 0) {
         *derr_out = 0;
     }
-    if (dynamic_limit_out != 0) {
-        *dynamic_limit_out = 0;
-    }
     if (approaching_close_out != 0) {
         *approaching_close_out = false;
     }
-    if (static_boost_out != 0) {
-        *static_boost_out = false;
-    }
-    if (control == 0) {
+    if (pid == 0) {
         return 0;
     }
 
-    pid_pos_t *pid = &control->pid;
-    const yaw_control_config_t *config = &control->config;
     int32_t abs_err = util_abs_i32(err_deg10);
-    int32_t deadband = config->deadband_deg10;
-    int32_t min_turn = config->min_turn_rpm;
-    int32_t izone = config->integral_zone_deg10;
-    int32_t ilimit = config->integral_limit_rpm;
+    int32_t deadband = YAW_DEADBAND_DEG10;
+    int32_t min_turn = YAW_MIN_TURN_RPM;
+    int32_t izone = YAW_INTEGRAL_ZONE_DEG10;
+    int32_t ilimit = YAW_INTEGRAL_LIMIT_RPM;
 
     /* 安全保证：积分区不得小于死区，否则死区内残留积分会累积 */
     if (izone < deadband) izone = deadband;
@@ -366,8 +276,8 @@ static int32_t yaw_pid_compute_turn(yaw_control_t *control,
     }
 
     /* ────── 计算误差变化 derr ────── */
-    /* 先预览 derr 供制动策略判断；该函数不推进 PID 历史，
-     * 首周期返回 0，随后由正式 PID 计算统一推进 first_run/last_err。 */
+    /* 先预览 derr 供策略判断；不推进 PID 历史，首周期返回 0，
+     * 随后的正式 PID 计算统一推进 first_run/last_err。 */
     int32_t derr = pid_pos_get_derr_start(pid, err_deg10);
     if (derr_out != 0) {
         *derr_out = derr;
@@ -378,9 +288,9 @@ static int32_t yaw_pid_compute_turn(yaw_control_t *control,
     bool approaching_target =
         ((err_deg10 > 0 && derr < 0) || (err_deg10 < 0 && derr > 0));
     bool approaching_fast = approaching_target &&
-        (util_abs_i32(derr) >= config->approach_derr_deg10);
-    bool approach_brake_active = config->approach_brake_enable &&
-        approaching_fast && abs_err <= config->approach_brake_zone_deg10;
+        (util_abs_i32(derr) >= YAW_APPROACH_DERR_DEG10);
+    bool approach_brake_active = YAW_APPROACH_BRAKE_ENABLE &&
+        approaching_fast && abs_err <= YAW_APPROACH_BRAKE_ZONE_DEG10;
     if (approaching_close_out != 0) {
         *approaching_close_out = approach_brake_active;
     }
@@ -420,8 +330,8 @@ static int32_t yaw_pid_compute_turn(yaw_control_t *control,
     /* ────── 动态限幅 ────── */
     /* 误差越大允许越大的输出，公式：cap = base + abs_err / divisor
      * 目的是：大误差时快速响应，小误差时精细调整 */
-    int32_t dynamic_limit = config->dynamic_cap_base_rpm +
-                            (abs_err / config->dynamic_cap_err_div);
+    int32_t dynamic_limit = YAW_DYNAMIC_CAP_BASE_RPM +
+                            (abs_err / YAW_DYNAMIC_CAP_ERR_DIV);
     if (dynamic_limit < min_turn) {
         dynamic_limit = min_turn;
     }
@@ -429,9 +339,6 @@ static int32_t yaw_pid_compute_turn(yaw_control_t *control,
         dynamic_limit = pid_pos_get_out_max(pid);
     }
     output = clamp_i32(output, -dynamic_limit, dynamic_limit);
-    if (dynamic_limit_out != 0) {
-        *dynamic_limit_out = dynamic_limit;
-    }
 
     /* ────── 接近制动 ────── */
     /* 误差快速变小且在制动区内，直接清零输出，依靠速度环自身的
@@ -444,19 +351,17 @@ static int32_t yaw_pid_compute_turn(yaw_control_t *control,
     /* 当 PID 输出小于最小修正值时，电机因静摩擦力无法转动。
      * 此时用恢复曲线替代 PID 输出，给一次明确的最小修正量帮助启动。 */
     int32_t err_sign = (err_deg10 > 0) ? 1 : -1;
-    int32_t recover_turn = yaw_recover_turn_for_error(
-        abs_err, deadband, config->min_turn_zone_deg10, min_turn,
-        config->recover_max_turn_rpm);
+    int32_t recover_turn = yaw_recover_turn_for_error(abs_err,
+                                                       deadband,
+                                                       YAW_MIN_TURN_ZONE_DEG10,
+                                                       min_turn);
     bool output_same_direction = (output == 0) ||
         ((output > 0 && err_sign > 0) || (output < 0 && err_sign < 0));
     if (allow_static_boost && recover_turn > 0 &&
-        abs_err <= config->min_turn_zone_deg10 &&
+        abs_err <= YAW_MIN_TURN_ZONE_DEG10 &&
         !approach_brake_active && output_same_direction &&
         util_abs_i32(output) < recover_turn) {
         output = (err_sign > 0) ? recover_turn : -recover_turn;
-        if (static_boost_out != 0) {
-            *static_boost_out = true;
-        }
     }
 
     /* 最终输出限幅并写回 pid->output */
@@ -477,14 +382,11 @@ void yaw_control_update(yaw_control_t *control,
 
     /* ────── 输出结构体默认值（安全清零） ────── */
     output->turn_rpm = 0;
-    output->control_target_deg10 = 0;
     output->control_error_deg10 = 0;
     output->derr_deg10 = 0;
-    output->dynamic_limit_rpm = 0;
     output->settled = false;
     output->speed_ff_enable = false;
     output->approaching_close = false;
-    output->static_boost_active = false;
 
     if (control == 0) {
         return;
@@ -500,8 +402,7 @@ void yaw_control_update(yaw_control_t *control,
     control->control_target_deg10 = yaw_target_ramp_step(
         control->control_target_deg10,
         target_yaw_deg10,
-        control->config.target_ramp_step_deg10);
-    output->control_target_deg10 = control->control_target_deg10;
+        YAW_TARGET_RAMP_STEP_DEG10);
 
     /* ────── 计算控制误差 ────── */
     output->control_error_deg10 = yaw_normalize_deg10(
@@ -509,16 +410,14 @@ void yaw_control_update(yaw_control_t *control,
     int32_t abs_control_error = util_abs_i32(output->control_error_deg10);
 
     /* ────── 到位锁存状态下的重捕获判定 ────── */
-    /* 已经到位（锁存）后，需要连续 2 个周期误差超过 2.0° 才退出锁存
+    /* 已经到位（锁存）后，需要连续 2 个周期误差超过 2.5° 才退出锁存
      * 重新启动 PID。这是为了避免 MPU 噪声或机械回弹导致的反复启停。 */
     if (control->settled_latch) {
-        if (abs_control_error >= control->config.reacquire_deg10) {
-            if (control->reacquire_count <
-                control->config.reacquire_confirm_count) {
+        if (abs_control_error >= YAW_REACQUIRE_DEG10) {
+            if (control->reacquire_count < YAW_REACQUIRE_CONFIRM_COUNT) {
                 control->reacquire_count++;
             }
-            if (control->reacquire_count >=
-                control->config.reacquire_confirm_count) {
+            if (control->reacquire_count >= YAW_REACQUIRE_CONFIRM_COUNT) {
                 /* 连续确认：退出锁存，复位 PID */
                 control->settled_latch = false;
                 control->reacquire_count = 0;
@@ -542,19 +441,17 @@ void yaw_control_update(yaw_control_t *control,
     /* allow_static_boost 仅在斜坡已到达最终目标时才允许启用，
      * 避免斜坡中途静态补偿干扰导致超调。 */
     bool allow_static_boost = (control->control_target_deg10 == target_yaw_deg10);
-    output->turn_rpm = yaw_pid_compute_turn(control,
+    output->turn_rpm = yaw_pid_compute_turn(&control->pid,
                                             output->control_error_deg10,
                                             allow_static_boost,
                                             &output->derr_deg10,
-                                            &output->dynamic_limit_rpm,
-                                            &output->approaching_close,
-                                            &output->static_boost_active);
+                                            &output->approaching_close);
 
     /* ────── 到位判定与锁存 ────── */
     /* 进入死区 或 接近制动完成 时锁存到位 */
-    if (abs_control_error <= control->config.deadband_deg10 ||
+    if (abs_control_error <= YAW_DEADBAND_DEG10 ||
         (output->turn_rpm == 0 && output->approaching_close &&
-         abs_control_error < control->config.reacquire_deg10)) {
+         abs_control_error < YAW_REACQUIRE_DEG10)) {
         control->settled_latch = true;
         control->reacquire_count = 0;
         pid_pos_reset(&control->pid);
@@ -570,6 +467,6 @@ void yaw_control_update(yaw_control_t *control,
      * - 误差在死区外
      * - 未进入接近制动状态 */
     output->speed_ff_enable = (!output->settled && output->turn_rpm != 0 &&
-                               abs_control_error > control->config.deadband_deg10 &&
+                               abs_control_error > YAW_DEADBAND_DEG10 &&
                                !output->approaching_close);
 }

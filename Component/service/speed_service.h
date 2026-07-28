@@ -51,14 +51,9 @@
 typedef struct {
     int32_t left_rpm;         /**< 左轮实测速度 (RPM) */
     int32_t right_rpm;        /**< 右轮实测速度 (RPM) */
-    int32_t left_target_rpm;   /**< 左轮目标速度 (RPM) */
-    int32_t right_target_rpm;  /**< 右轮目标速度 (RPM) */
-    int32_t left_setpoint_rpm; /**< 左轮斜坡后设定点 RPM */
-    int32_t right_setpoint_rpm;/**< 右轮斜坡后设定点 RPM */
-    int32_t left_pwm;          /**< 左轮最终 PWM */
-    int32_t right_pwm;         /**< 右轮最终 PWM */
-    bool low_speed_ff_enable;  /**< yaw 层是否请求低速前馈 */
-    bool stopped;              /**< true=目标、斜坡设定点和 PWM 均已归零 */
+    int32_t left_target_rpm;  /**< 左轮目标速度 (RPM) */
+    int32_t right_target_rpm; /**< 右轮目标速度 (RPM) */
+    bool stopped;             /**< true=目标、斜坡设定点和 PWM 均已归零 */
 } speed_service_state_t;
 
 /**
@@ -90,10 +85,6 @@ bool speed_service_set_target(int32_t left_rpm, int32_t right_rpm);
 bool speed_service_set_target_with_ff(int32_t left_rpm,
                                       int32_t right_rpm,
                                       bool low_speed_ff_enable);
-
-/** @brief 在线设置/读取低速启动前馈 PWM。 */
-void speed_service_set_start_ff_pwm(int32_t pwm);
-int32_t speed_service_get_start_ff_pwm(void);
 
 /**
  * @brief  10ms 节拍入口：采样编码器增量，累计到 50ms 执行 PID 并输出 PWM。

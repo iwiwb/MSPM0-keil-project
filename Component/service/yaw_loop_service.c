@@ -25,7 +25,6 @@
 #include "control/yaw_control.h"
 #include "FreeRTOS.h"
 #include "queue.h"
-#include "task.h"
 
 /**
  * @brief  yaw 目标消息结构体（模块内部使用）。
@@ -53,7 +52,6 @@ typedef struct {
 static QueueHandle_t g_yaw_target_queue = NULL;  /* 目标队列（长度 1，覆盖写） */
 static QueueHandle_t g_yaw_state_queue = NULL;   /* 状态队列（长度 1，覆盖写） */
 static yaw_loop_context_t g_yaw_ctx;             /* yaw 环单例上下文 */
-static volatile bool g_yaw_estop_latched = false;/* 调试急停锁存，阻止按键/串口重启 */
 
 
 /**
@@ -77,15 +75,8 @@ static void yaw_loop_update_50ms(yaw_loop_context_t *ctx)
     status->base_speed_rpm = target->value.base_speed_rpm;
     status->target_yaw_deg10 = target->value.target_yaw_deg10;
     status->enabled = target->enabled;
-    status->estop_latched = g_yaw_estop_latched;
-    status->control_target_deg10 = 0;
-    status->control_error_deg10 = 0;
-    status->derr_deg10 = 0;
-    status->dynamic_limit_rpm = 0;
     status->settled = false;
     status->speed_ff_enable = false;
-    status->approaching_close = false;
-    status->static_boost_active = false;
     status->attitude_valid = false;
 
     if (!target->enabled) {
@@ -114,14 +105,8 @@ static void yaw_loop_update_50ms(yaw_loop_context_t *ctx)
 
         /* 将算法输出同步到状态快照 */
         status->turn_rpm = control_out.turn_rpm;
-        status->control_target_deg10 = control_out.control_target_deg10;
-        status->control_error_deg10 = control_out.control_error_deg10;
-        status->derr_deg10 = control_out.derr_deg10;
-        status->dynamic_limit_rpm = control_out.dynamic_limit_rpm;
         status->settled = control_out.settled;
         status->speed_ff_enable = control_out.speed_ff_enable;
-        status->approaching_close = control_out.approaching_close;
-        status->static_boost_active = control_out.static_boost_active;
         status->attitude_valid = true;
     }
 
@@ -153,7 +138,6 @@ bool yaw_loop_service_init(void)
     /* 清零上下文并初始化 yaw 控制器（装入默认 PID 参数） */
     yaw_loop_context_t init = {0};
     g_yaw_ctx = init;
-    g_yaw_estop_latched = false;
     yaw_control_init(&g_yaw_ctx.control);
     return true;
 }
@@ -189,8 +173,7 @@ bool yaw_loop_service_set_target(int32_t base_speed_rpm,
     yaw_target_msg_t target = {0};
     app_yaw_status_t state = {0};
 
-    if (g_yaw_target_queue == NULL || g_yaw_state_queue == NULL ||
-        g_yaw_estop_latched) {
+    if (g_yaw_target_queue == NULL || g_yaw_state_queue == NULL) {
         return false;
     }
 
@@ -210,73 +193,6 @@ bool yaw_loop_service_set_target(int32_t base_speed_rpm,
 
     /* 将目标消息写入队列（覆盖写） */
     return (xQueueOverwrite(g_yaw_target_queue, &target) == pdPASS);
-}
-
-
-void yaw_loop_service_disable(void)
-{
-    yaw_target_msg_t target = {0};
-    app_yaw_status_t state = {0};
-
-    if (g_yaw_target_queue == NULL || g_yaw_state_queue == NULL) {
-        return;
-    }
-
-    (void)xQueuePeek(g_yaw_state_queue, &state, 0);
-    target.value.target_yaw_deg10 = state.target_yaw_deg10;
-    target.enabled = false;
-    target.reset_pid = true;
-    (void)xQueueOverwrite(g_yaw_target_queue, &target);
-
-    state.base_speed_rpm = 0;
-    state.enabled = false;
-    state.estop_latched = g_yaw_estop_latched;
-    state.turn_rpm = 0;
-    state.settled = false;
-    state.speed_ff_enable = false;
-    state.approaching_close = false;
-    state.static_boost_active = false;
-    (void)xQueueOverwrite(g_yaw_state_queue, &state);
-}
-
-
-void yaw_loop_service_estop(void)
-{
-    g_yaw_estop_latched = true;
-    yaw_loop_service_disable();
-}
-
-
-void yaw_loop_service_clear_estop(void)
-{
-    g_yaw_estop_latched = false;
-    yaw_loop_service_disable();
-}
-
-
-bool yaw_loop_service_set_config(const yaw_control_config_t *config)
-{
-    if (config == NULL) {
-        return false;
-    }
-
-    taskENTER_CRITICAL();
-    yaw_control_set_config(&g_yaw_ctx.control, config);
-    taskEXIT_CRITICAL();
-    return true;
-}
-
-
-bool yaw_loop_service_get_config(yaw_control_config_t *config)
-{
-    if (config == NULL) {
-        return false;
-    }
-
-    taskENTER_CRITICAL();
-    yaw_control_get_config(&g_yaw_ctx.control, config);
-    taskEXIT_CRITICAL();
-    return true;
 }
 
 
