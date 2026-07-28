@@ -87,8 +87,9 @@ static uint8_t icm_read_reg(uint8_t reg)
 #define ICM20602_PWR_MGMT_2          0x6C
 #define ICM20602_WHO_AM_I            0x75
 
-/** WHO_AM_I 期望值 (ICM20602 = 0x12) */
-#define ICM20602_WHO_AM_I_VAL        0x12
+/** WHO_AM_I: 标准 ICM20602 为 0x12；当前兼容芯片实测为 0x2E。 */
+#define ICM20602_WHO_AM_I_VAL_STANDARD  0x12
+#define ICM20602_WHO_AM_I_VAL_COMPAT    0x2E
 
 /* INT_PIN_CFG 位 */
 #define BIT_ACTL                    0x80  /* 中断低有效 */
@@ -578,9 +579,12 @@ int icm20602_init(void)
     /* ── 寄存器配置 ── */
     icm_register_init();
 
-    /* ── 校验通信 (WHO_AM_I 应为 0x12) ── */
+    /* ── 校验通信 ──
+     * 0x12 为标准 ICM20602；当前模块经 DAP 验证为 0x2E，且量程、采样率、
+     * 电源管理寄存器均可正确回读，因此作为寄存器兼容器件接受。 */
     whoami = icm_read_reg(ICM20602_WHO_AM_I);
-    if (whoami != ICM20602_WHO_AM_I_VAL) {
+    if (whoami != ICM20602_WHO_AM_I_VAL_STANDARD &&
+        whoami != ICM20602_WHO_AM_I_VAL_COMPAT) {
         return -2;
     }
 

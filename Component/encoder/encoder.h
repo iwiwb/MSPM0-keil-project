@@ -26,7 +26,7 @@
 #include <stdint.h>
 
 /** @brief 编码器每圈脉冲数 (实测标定值) */
-#define ENCODER_COUNTS_PER_REV      (440)
+#define ENCODER_COUNTS_PER_REV      (2500)
 
 /** @brief 左轮编码器每圈脉冲数 */
 #define ENCODER_LEFT_COUNTS_PER_REV  ENCODER_COUNTS_PER_REV

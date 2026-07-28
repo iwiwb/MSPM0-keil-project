@@ -29,30 +29,41 @@
  *  所有角度以 deg10 为单位（0.1°），PID 系数以 milli 为单位（×1000）。
  *  修改此处参数后重新编译即可生效。
  * ═══════════════════════════════════════════════════════════════════════════ */
+/* ── PID 核心参数（决定响应力度与阻尼） ── */
 #define YAW_LOOP_PERIOD_MS             50     /* yaw 控制周期，与 speed 环 50ms 对齐 */
-#define YAW_PID_DEFAULT_KP_MILLI       200    /* Kp = 0.200，比例增益 */
-#define YAW_PID_DEFAULT_KI_MILLI       0      /* 关闭积分，避免到位后积分残留 */
-#define YAW_PID_DEFAULT_KD_MILLI       240    /* Kd = 0.240，抑制加速后的超调 */
-#define YAW_PID_OUTPUT_LIMIT_RPM       180    /* PID 输出限幅 ±180 RPM */
+#define YAW_PID_DEFAULT_KP_MILLI       180    /* Kp = 0.180，比例增益 */
+#define YAW_PID_DEFAULT_KI_MILLI       0      /* Ki = 0，关闭积分，避免到位后残留 */
+#define YAW_PID_DEFAULT_KD_MILLI       240    /* Kd = 0.240，微分阻尼，抑制超调 */
+#define YAW_PID_OUTPUT_LIMIT_RPM       180    /* PID 输出绝对限幅 ±180 RPM */
 
-/* 动态限幅参数：限幅值 = 基础值 + 绝对误差 / 除数 */
-#define YAW_DYNAMIC_CAP_BASE_RPM       50     /* 适度加速版本的动态限幅基础值 */
-#define YAW_DYNAMIC_CAP_ERR_DIV        5     /* 误差每 5 个 0.1° 增加 1 RPM */
+/* ── 响应速度（唯一调速度的入口） ──
+ * 目标斜坡：每 50ms 内部目标最多推进 step_deg10 个 0.1°。
+ * 调大 → 转向更快；调小 → 更平缓。其余参数固定不要动。 */
+#define YAW_TARGET_RAMP_STEP_DEG10     360    /* 360 → 720°/s，自动测试 45°/90° 均 0 超调 */
 
+/* ── 动态限幅（误差越大允许越大的转向速度） ──
+ * 限幅值 = base + abs(err) / div，但不低于最小修正，不高于 PID 限幅。 */
+#define YAW_DYNAMIC_CAP_BASE_RPM       50     /* 限幅基础值 (RPM) */
+#define YAW_DYNAMIC_CAP_ERR_DIV        5      /* 误差每 5 个 0.1° 增加 1 RPM 上限 */
+
+/* ── 小误差恢复曲线（消除“急停→爬行”分段感） ──
+ * 误差在 (deadband, zone] 内，转向速度从 min_turn 线性升到 recover_max。
+ * zone 要 ≥ 最大阶跃角，否则大角度阶跃无减速过渡会超调。 */
+#define YAW_MIN_TURN_ZONE_DEG10        450    /* 恢复区范围：45° 以内启用连续曲线 */
+#define YAW_RECOVER_MAX_TURN_RPM       30     /* 恢复曲线最大转向速度 (RPM) */
+
+/* ── 到位判定与重捕获滞回 ── */
 #define YAW_MIN_TURN_RPM               10     /* 死区外最小修正量，克服静摩擦 */
 #define YAW_DEADBAND_DEG10             12     /* 死区：1.2° 以内认为到位 */
-#define YAW_REACQUIRE_DEG10            25     /* 到位后误差超过 2.5° 才重捕获 */
-#define YAW_REACQUIRE_CONFIRM_COUNT    2U     /* 重捕获确认次数：连续 2 周期超阈值才退出锁存 */
+#define YAW_REACQUIRE_DEG10            25     /* 到位后误差超过 2.5° 才重新启动 PID */
+#define YAW_REACQUIRE_CONFIRM_COUNT    2U     /* 连续 2 周期超阈值才退出锁存 */
 
-/* 积分分离参数 */
+/* ── 积分分离（当前 Ki=0，以下参数不生效，保留框架） ── */
 #define YAW_INTEGRAL_ZONE_DEG10        120    /* 积分区：12° 以内才允许积分积累 */
-#define YAW_INTEGRAL_LIMIT_RPM         0      /* Ki=0，积分贡献保持关闭 */
+#define YAW_INTEGRAL_LIMIT_RPM         0      /* 积分贡献绝对限幅 (RPM) */
 
-/* 小误差恢复曲线参数 */
-#define YAW_MIN_TURN_ZONE_DEG10        180    /* 恢复区：18° 以内启用连续恢复速度曲线 */
-#define YAW_TARGET_RAMP_STEP_DEG10     500    /* 每 50ms 最多改变 16°（320°/s） */
-#define YAW_RECOVER_MAX_TURN_RPM       16     /* 恢复曲线最大转向速度 */
-#define YAW_APPROACH_BRAKE_ZONE_DEG10  120    /* 保留的接近制动区参数 */
+/* ── 接近制动（当前禁用，保留框架） ── */
+#define YAW_APPROACH_BRAKE_ZONE_DEG10  120    /* 制动生效区 */
 #define YAW_APPROACH_DERR_DEG10        2      /* 快速接近判定阈值：0.2°/周期 */
 #define YAW_APPROACH_BRAKE_ENABLE      false  /* 禁用硬清零制动，消除分段小碎步 */
 
