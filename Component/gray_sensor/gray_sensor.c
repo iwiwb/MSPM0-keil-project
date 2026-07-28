@@ -107,7 +107,7 @@ static uint32_t gray_sensor_elapsed_cycles(uint32_t start, uint32_t now)
  *
  * @details 启动转换后用 SysTick 轮询等待 MEM0 结果寄存器就绪标志。
  * 超时阈值 = GRAY_SENSOR_ADC_TIMEOUT_US(100μs)，超时则禁用转换并返回 false。
- * 调用方（scan_raw）在超时时会清零整帧 raw 并返回 false，service 据此报 ADC 故障。
+ * 调用方（scan_raw）在超时时会清零整帧 raw 并返回 false。
  */
 static bool gray_sensor_adc_read_once(uint16_t *value)
 {
@@ -186,7 +186,7 @@ bool gray_sensor_scan_raw(uint16_t raw[GRAY_SENSOR_CHANNEL_COUNT])
              sample++) {
             uint16_t adc_value = 0U;
             if (!gray_sensor_adc_read_once(&adc_value)) {
-                /* 任一路 ADC 超时 → 整帧清零，service 报 ADC 故障 */
+                /* 任一路 ADC 超时则整帧清零并返回失败。 */
                 memset(raw, 0, sizeof(uint16_t) * GRAY_SENSOR_CHANNEL_COUNT);
                 return false;
             }
@@ -230,7 +230,7 @@ bool gray_sensor_scan_raw(uint16_t raw[GRAY_SENSOR_CHANNEL_COUNT])
  *
  * 2. 有效性检查：
  *    span = white - black < MIN_CALIBRATION_SPAN(100) → 该路无效，
- *    valid_mask 对应位不置 1，service 检查 valid_mask != 0xFF 报 CAL 故障。
+ *    valid_mask 对应位不置 1。
  *
  * 3. 滞回二值化（生成 digital_mask，供显示和调试）：
  *    上下阈值按标定值的 1/3 和 2/3 位置设置，中间为滞回区：
@@ -334,8 +334,7 @@ bool gray_sensor_process(const uint16_t raw[GRAY_SENSOR_CHANNEL_COUNT],
  *   2. process  → 归一化 + 滞回二值化（使用 g_default_white/black 标定值）
  *   3. 保存 digital_mask 供下一帧滞回使用
  *
- * ADC 超时 → out->adc_ok=false，service 报 ADC 故障；
- * 标定无效 → 返回 false，service 报 CALIBRATION 故障。
+ * ADC 超时会令 out->adc_ok=false；标定无效时返回 false。
  */
 bool gray_sensor_read(gray_sensor_data_t *out)
 {

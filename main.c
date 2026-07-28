@@ -25,7 +25,7 @@ static void prvSetupHardware(void)
 int main(void)
 {
     prvSetupHardware();
-    uart0_sendStr("M0 Gray Tracking Ready | OUT=PB25/A0_4 | PB21 start/stop | PA18 distance\r\n");
+    uart0_sendStr("M0 Gray Tracking Ready | OUT=PB25/A0_4 | PB21 start | PA18 distance\r\n");
     app_tasks_start();
     while (1) {}
 }

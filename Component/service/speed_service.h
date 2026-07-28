@@ -49,13 +49,4 @@ bool speed_service_get_state(speed_service_state_t *out);
 /** 便捷查询：两轮是否已完全停稳。用于 yaw 到位等待判断。 */
 bool speed_service_wheels_stopped_snapshot(void);
 
-/** 锁存紧急停车：立即制动并拒绝后续非零目标，直到显式清除。 */
-void speed_service_emergency_stop(void);
-
-/** 清除紧急停车锁存；仅允许由新的显式运动命令调用。 */
-void speed_service_clear_emergency_stop(void);
-
-/** 查询紧急停车是否已锁存。 */
-bool speed_service_is_emergency_stopped(void);
-
 #endif /* SPEED_SERVICE_H */

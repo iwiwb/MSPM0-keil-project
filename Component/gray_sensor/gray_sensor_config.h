@@ -36,15 +36,13 @@
  * 太短会采到切换瞬间的毛刺；太大则 8 路总采样时间超出 10ms 周期。 */
 #define GRAY_SENSOR_ADDRESS_SETTLE_US         10U
 
-/* 单次 ADC 转换超时时间（微秒）。超时说明 ADC 硬件异常，
- * scan_raw 返回 false，service 层据此报 ADC 故障停车。 */
+/* 单次 ADC 转换超时时间（微秒）。超时后 scan_raw 返回 false。 */
 #define GRAY_SENSOR_ADC_TIMEOUT_US            100U
 
 /* ── 标定有效性 ────────────────────────────────────────────────────────── */
 
 /* 标定跨度最小值：white - black 的最小允许差值。
- * 跨度 < 此值 → 该通道标定无效（传感器坏线/安装太高/光照不足），
- * valid_mask 对应位不置 1，service 层检查 valid_mask != 0xFF 时报 CAL 故障。
+ * 跨度 < 此值表示该通道标定无效，valid_mask 对应位不置 1。
  * 当前值 100 约为满量程 4095 的 2.4%，低于此说明该路几乎无法区分黑白。 */
 #define GRAY_SENSOR_MIN_CALIBRATION_SPAN       100U
 
@@ -56,24 +54,12 @@
  * 当前值 1000 约为满量程 24%，低于此说明该路确实压在黑线上。 */
 #define GRAY_SENSOR_LINE_STRONG_MIN           1000U
 
-/* 有效线的最大强黑通道数：1~4 路强黑 = 正常线，
- * 0 路 = 全白（丢线），5~8 路 = 黑区过宽/阴影（丢线）。
- * 循迹 control 的 analyze_sensor() 使用此值做 line_detected 判断。 */
-#define GRAY_SENSOR_LINE_STRONG_CHANNEL_MAX      4U
-
 /* ── 物理安装方向 ────────────────────────────────────────────────────────── */
 
 /* 传感器倒装时设为 1，使数组下标仍保持"左到右"物理顺序。
  * 正常安装（芯片朝下、线序从左到右对应 CH1~CH8）= 0。
  * 倒装时 ADC 扫描顺序与物理左右相反，设为 1 后 scan_raw 自动反转下标。 */
 #define GRAY_SENSOR_REVERSE_ORDER              0
-
-/* ── 标定就绪标志 ────────────────────────────────────────────────────────── */
-
-/* 完成实车白/黑各 200 帧标定并替换下方数组后，必须手动改为 1。
- * 为 0 时 service 层拒绝启动循迹，报 CALIBRATION 故障，
- * 防止用临时/默认值直接驱动实车。 */
-#define GRAY_SENSOR_CALIBRATION_READY          1
 
 /* ── 逐路标定值（核心数据）─────────────────────────────────────────────────
  *
