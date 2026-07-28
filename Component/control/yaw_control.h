@@ -47,7 +47,6 @@ typedef struct {
     int32_t derr_deg10;            /**< 本周期误差变化量 (deg10/50ms) */
     bool settled;                  /**< true=已进入到位保持区 */
     bool speed_ff_enable;          /**< true=允许速度环启用低速前馈 */
-    bool approaching_close;        /**< true=接近目标且误差快速变小（制动态） */
 } yaw_control_output_t;
 
 /**

@@ -46,8 +46,8 @@ typedef struct {
 } yaw_loop_context_t;
 
 #define YAW_LOOP_TIMER_TICK_MS      10   /* TIMER_0 硬件节拍 10ms */
-#define YAW_LOOP_PERIOD_MS          50   /* yaw 控制周期 50ms（与 speed 环对齐） */
-#define YAW_LOOP_DIVIDER            (YAW_LOOP_PERIOD_MS / YAW_LOOP_TIMER_TICK_MS)  /* = 5 */
+#define YAW_LOOP_PERIOD_MS          10   /* yaw 控制周期 10ms（与 TIMER_0 节拍一致） */
+#define YAW_LOOP_DIVIDER            (YAW_LOOP_PERIOD_MS / YAW_LOOP_TIMER_TICK_MS)  /* = 1 */
 
 static QueueHandle_t g_yaw_target_queue = NULL;  /* 目标队列（长度 1，覆盖写） */
 static QueueHandle_t g_yaw_state_queue = NULL;   /* 状态队列（长度 1，覆盖写） */
