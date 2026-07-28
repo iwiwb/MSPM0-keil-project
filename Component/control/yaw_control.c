@@ -371,19 +371,16 @@ void yaw_control_update(yaw_control_t *control,
     }
 
     /* ────── 执行 PID 计算 ────── */
-    /* 目标斜坡尚未到最终目标时，即使单步误差落入死区也不能判定到位。
-     * 否则斜坡步长小于死区时，首个周期就会误锁存 settled。 */
-    bool final_target_reached =
-        (control->control_target_deg10 ==
-         yaw_normalize_deg10(target_yaw_deg10));
+    /* allow_static_boost 仅在斜坡已到达最终目标时才允许启用，
+     * 避免斜坡中途静态补偿干扰导致超调。 */
+    bool allow_static_boost = (control->control_target_deg10 == target_yaw_deg10);
     output->turn_rpm = yaw_pid_compute_turn(&control->pid,
                                             output->control_error_deg10,
-                                            final_target_reached,
+                                            allow_static_boost,
                                             &output->derr_deg10);
 
     /* ────── 到位判定与锁存 ────── */
-    if (final_target_reached &&
-        abs_control_error <= YAW_DEADBAND_DEG10) {
+    if (abs_control_error <= YAW_DEADBAND_DEG10) {
         control->settled_latch = true;
         control->reacquire_count = 0;
         pid_pos_reset(&control->pid);

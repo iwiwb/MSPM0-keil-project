@@ -387,15 +387,12 @@ int32_t pid_pos_get_out_max(const pid_pos_t *pid)
 
 int32_t pid_pos_get_derr_start(pid_pos_t *pid, int32_t err)
 {
-    if (pid == 0) {
+    if (pid == 0 || pid->first_run) {
         return 0;
     }
 
-    if (pid->first_run) {
-        pid->first_run = 0U;
-        return 0;
-    }
-
+    /* 这里只预览derr，不推进first_run/last_err。
+     * 状态统一由随后调用的正式PID计算推进，避免首次D项冲击。 */
     return err - pid->last_err;
 }
 

@@ -42,6 +42,8 @@
 
 #define TRACKING_DEBUG_PRINT_ENABLE 0
 
+#define LINE_TRACKING_DEFAULT_BASE_RPM        50  /* PB21默认速度；0=禁用启动 */
+
 static const int32_t g_tracking_distance_presets[] = {
     50000, 100000, 150000, 200000
 };
@@ -169,6 +171,7 @@ static int8_t g_corner_direction = 0;       /**< +1=左转，-1=右转 */
 #define CORNER_ADVANCE_COUNTS               3500  /* 检测到直角后直行编码器计数 */
 #define CORNER_DETECT_FRAMES                  1  /* 连续确认帧数，去抖 */
 #define CORNER_TURN_TARGET_DEG10             900  /* 90° = 900个0.1° */
+#define CORNER_YAW_SETTLE_DEG10               12  /* 最终角误差1.2°内才结束 */
 /** 检查当前灰度帧是否为直角弯。返回+1=左弯，-1=右弯，0=否。 */
 static int8_t detect_corner(const app_line_tracking_status_t *status)
 {
@@ -207,6 +210,118 @@ static bool corner_update_total_distance(void)
         return false;
     }
     return true;
+}
+
+static int32_t corner_average_count(const speed_service_state_t *speed)
+{
+    return (int32_t)(((int64_t)speed->left_count + speed->right_count) / 2);
+}
+
+static void corner_step_tracking(void)
+{
+    app_line_tracking_status_t status;
+
+    line_tracking_service_step_10ms();
+    if (!app_tasks_get_line_tracking_status(&status) || !status.active) {
+        g_corner_detect_count = 0U;
+        return;
+    }
+
+    int8_t direction = detect_corner(&status);
+    if (direction == 0) {
+        g_corner_detect_count = 0U;
+        return;
+    }
+    if (++g_corner_detect_count < CORNER_DETECT_FRAMES) {
+        return;
+    }
+
+    speed_service_state_t speed = {0};
+    (void)speed_service_get_state(&speed);
+    g_corner_direction = direction;
+    g_corner_advance_start = corner_average_count(&speed);
+    g_corner_detect_count = 0U;
+    g_corner_state = CORNER_ADVANCE;
+    line_tracking_service_pause();
+}
+
+static void corner_step_advance(void)
+{
+    if (!corner_update_total_distance()) {
+        return;
+    }
+
+    (void)speed_service_set_target(LINE_TRACKING_DEFAULT_BASE_RPM,
+                                   LINE_TRACKING_DEFAULT_BASE_RPM);
+    speed_service_state_t speed = {0};
+    (void)speed_service_get_state(&speed);
+    int32_t travelled = util_abs_i32(
+        corner_average_count(&speed) - g_corner_advance_start);
+    if (travelled >= CORNER_ADVANCE_COUNTS) {
+        (void)speed_service_set_target(0, 0);
+        g_corner_state = CORNER_TURN_WAIT_ATTITUDE;
+    }
+}
+
+static void corner_step_wait_attitude(void)
+{
+    if (!corner_update_total_distance()) {
+        return;
+    }
+
+    (void)speed_service_set_target(0, 0);
+    app_attitude_t attitude;
+    if (!app_tasks_get_attitude(&attitude) || !attitude.valid) {
+        return;
+    }
+
+    int32_t target = yaw_normalize_deg10(
+        attitude.yaw_deg10 +
+        g_corner_direction * CORNER_TURN_TARGET_DEG10);
+    if (yaw_loop_service_set_target(0, target)) {
+        g_corner_state = CORNER_TURN_ACTIVE;
+    }
+}
+
+static void corner_finish_turn(void)
+{
+    (void)speed_service_set_target(0, 0);
+    (void)yaw_loop_service_set_target(0, 0);
+    line_tracking_service_resume();
+    g_corner_state = CORNER_IDLE;
+}
+
+static void corner_step_turn(void)
+{
+    if (!corner_update_total_distance() ||
+        !yaw_loop_service_step_10ms()) {
+        return;
+    }
+
+    app_yaw_status_t yaw = {0};
+    if (!app_tasks_get_yaw_status(&yaw) || !yaw.enabled) {
+        return;
+    }
+    if (!yaw.attitude_valid) {
+        (void)speed_service_set_target(0, 0);
+        return;
+    }
+
+    bool final_settled = yaw.settled &&
+        util_abs_i32(yaw.error_yaw_deg10) <= CORNER_YAW_SETTLE_DEG10;
+    if (yaw.turn_rpm != 0) {
+        (void)speed_service_set_target_with_ff(
+            yaw.base_speed_rpm - yaw.turn_rpm,
+            yaw.base_speed_rpm + yaw.turn_rpm,
+            yaw.speed_ff_enable);
+    } else if (final_settled) {
+        (void)speed_service_set_target(0, 0);
+    }
+    /* 中间斜坡误settled时保持上一轮速，不制动；控制器会自行重捕获。 */
+
+    if (final_settled && speed_service_wheels_stopped_snapshot()) {
+        corner_finish_turn();
+    }
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -304,107 +419,18 @@ static void tracking_task(void *pvParameters)
         (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
         switch (g_corner_state) {
-        case CORNER_IDLE: {
-            line_tracking_service_step_10ms();
-
-            /* 仅在循迹运行中检测直角弯。 */
-            app_line_tracking_status_t status;
-            if (app_tasks_get_line_tracking_status(&status) && status.active) {
-                int8_t dir = detect_corner(&status);
-                if (dir != 0) {
-                    if (++g_corner_detect_count >= CORNER_DETECT_FRAMES) {
-                        g_corner_direction = dir;
-                        g_corner_state = CORNER_ADVANCE;
-                        g_corner_detect_count = 0U;
-                        line_tracking_service_pause();
-
-                        speed_service_state_t speed = {0};
-                        (void)speed_service_get_state(&speed);
-                        g_corner_advance_start =
-                            (int32_t)(((int64_t)speed.left_count +
-                                       speed.right_count) / 2);
-                    }
-                } else {
-                    g_corner_detect_count = 0U;
-                }
-            }
+        case CORNER_IDLE:
+            corner_step_tracking();
             break;
-        }
-
-        case CORNER_ADVANCE: {
-            if (!corner_update_total_distance()) {
-                break;
-            }
-
-            /* 两轮同速直行，直到达到直行段计数。 */
-            (void)speed_service_set_target(LINE_TRACKING_DEFAULT_BASE_RPM,
-                                           LINE_TRACKING_DEFAULT_BASE_RPM);
-            speed_service_state_t speed = {0};
-            (void)speed_service_get_state(&speed);
-            int32_t current_avg =
-                (int32_t)(((int64_t)speed.left_count + speed.right_count) / 2);
-            int32_t travelled = current_avg - g_corner_advance_start;
-            if (travelled < 0) {
-                travelled = -travelled;
-            }
-            if (travelled >= CORNER_ADVANCE_COUNTS) {
-                /* 直行完成后立即制动；姿态无效时原地等待，不再沿用直行目标。 */
-                (void)speed_service_set_target(0, 0);
-                g_corner_state = CORNER_TURN_WAIT_ATTITUDE;
-            }
+        case CORNER_ADVANCE:
+            corner_step_advance();
             break;
-        }
-
-        case CORNER_TURN_WAIT_ATTITUDE: {
-            if (!corner_update_total_distance()) {
-                break;
-            }
-
-            /* 用户选择一直等待：等待期间保持制动，直到姿态有效。 */
-            (void)speed_service_set_target(0, 0);
-            app_attitude_t att;
-            if (app_tasks_get_attitude(&att) && att.valid) {
-                int32_t target_yaw = yaw_normalize_deg10(
-                    att.yaw_deg10 +
-                    g_corner_direction * CORNER_TURN_TARGET_DEG10);
-                if (yaw_loop_service_set_target(0, target_yaw)) {
-                    g_corner_state = CORNER_TURN_ACTIVE;
-                }
-            }
+        case CORNER_TURN_WAIT_ATTITUDE:
+            corner_step_wait_attitude();
             break;
-        }
-
-        case CORNER_TURN_ACTIVE: {
-            if (!corner_update_total_distance()) {
-                break;
-            }
-
-            /* 10ms执行yaw角环，并把base+-turn转换成左右轮目标。 */
-            (void)yaw_loop_service_step_10ms();
-
-            app_yaw_status_t yaw = {0};
-            if (app_tasks_get_yaw_status(&yaw) && yaw.enabled) {
-                if (!yaw.attitude_valid) {
-                    (void)speed_service_set_target(0, 0);
-                } else {
-                    int32_t left = yaw.base_speed_rpm - yaw.turn_rpm;
-                    int32_t right = yaw.base_speed_rpm + yaw.turn_rpm;
-                    (void)speed_service_set_target_with_ff(
-                        left, right, yaw.speed_ff_enable);
-                }
-            }
-
-            if (yaw_loop_service_is_settled() &&
-                speed_service_wheels_stopped_snapshot()) {
-                /* 转向完成，清零角环输出并恢复原循迹PD。 */
-                (void)speed_service_set_target(0, 0);
-                (void)yaw_loop_service_set_target(0, 0);
-                line_tracking_service_resume();
-                g_corner_state = CORNER_IDLE;
-            }
+        case CORNER_TURN_ACTIVE:
+            corner_step_turn();
             break;
-        }
-
         default:
             g_corner_state = CORNER_IDLE;
             break;

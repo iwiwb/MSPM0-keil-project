@@ -9,7 +9,7 @@
 #define LINE_TRACKING_CONFIG_H
 
 /* 日常调参区。 */
-#define LINE_TRACKING_DEFAULT_BASE_RPM        50  /* PB21默认速度；0=禁用启动 */
+
 #define LINE_TRACKING_PID_KP_MILLI             1  /* Kp=0.006，决定纠偏力度 */
 #define LINE_TRACKING_PID_KD_MILLI            10  /* Kd=0.055，抑制位置突变 */
 #define LINE_TRACKING_TURN_LIMIT_PERCENT     150  /* turn上限=base的150% */

@@ -178,8 +178,8 @@ void    pid_pos_set_integral_milli(pid_pos_t *pid, int32_t integral_milli);
 int32_t pid_pos_get_ki_milli(const pid_pos_t *pid);
 int32_t pid_pos_get_out_max(const pid_pos_t *pid);
 
-/** @brief 计算 derr + 处理 first_run，供策略层提前获取误差变化。
- *   @return 首周期 0，之后为 err - last_err。内部推进 first_run 状态。 */
+/** @brief 在PID正式计算前预览derr，不推进内部历史状态。
+ *   @return 首周期0，之后为err-last_err；状态由正式计算统一推进。 */
 int32_t pid_pos_get_derr_start(pid_pos_t *pid, int32_t err);
 
 /**
