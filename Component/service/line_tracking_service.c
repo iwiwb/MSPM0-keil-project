@@ -77,7 +77,7 @@ bool line_tracking_service_start(int32_t target_counts,
     };
 
     /* 运行期间拒绝重复START，避免距离基准和PD历史被中途重置。 */
-    if (g_command_queue == NULL || target_counts <= 0 ||
+    if (g_command_queue == NULL || target_counts <= 0 || base_rpm <= 0 ||
         base_rpm > LINE_TRACKING_MAX_INPUT_RPM ||
         line_tracking_service_is_active_snapshot()) {
         return false;
@@ -104,10 +104,11 @@ void line_tracking_service_step_10ms(void)
         g_state.remaining_counts = g_distance_control.remaining;
         g_state.base_rpm = command.base_rpm;
         g_state.active = g_distance_control.active;
+        g_paused = false;
     }
 
-    /* 未启动、已经到达或被直角机动暂停时不读取灰度。 */
-    if (!g_state.active || g_paused) {
+    /* 未启动或已经到达时不读取灰度。 */
+    if (!g_state.active) {
         return;
     }
 
@@ -128,12 +129,22 @@ void line_tracking_service_step_10ms(void)
         return;
     }
 
+    /* 直角机动暂停期间仍累计总距离，但不采灰度、不覆盖机动轮速。 */
+    if (g_paused) {
+        g_state.travelled_counts = g_distance_control.travelled;
+        g_state.remaining_counts = g_distance_control.remaining;
+        publish_state();
+        return;
+    }
+
     /* 阶段3：采集一帧灰度并生成左右轮目标。
      * 采样失败时sensor保持无效，control会令turn=0继续直行。 */
     gray_sensor_data_t sensor = {0};
     line_tracking_output_t output = {0};
     (void)gray_sensor_read(&sensor);
+
     line_tracking_control_update(&g_line_control, &sensor, &output);
+
     (void)speed_service_set_target(output.left_target_rpm,
                                    output.right_target_rpm);
 
@@ -172,5 +183,8 @@ void line_tracking_service_pause(void)
 void line_tracking_service_resume(void)
 {
     g_paused = false;
-    line_tracking_control_reset(&g_line_control);
+    if (g_state.active && g_state.base_rpm > 0) {
+        /* 保留本次距离进度，仅重启PD并恢复START时的基础速度。 */
+        line_tracking_control_start(&g_line_control, g_state.base_rpm);
+    }
 }

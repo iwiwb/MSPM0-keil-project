@@ -10,15 +10,10 @@
 
 /* 日常调参区。 */
 #define LINE_TRACKING_DEFAULT_BASE_RPM        50  /* PB21默认速度；0=禁用启动 */
-#define LINE_TRACKING_PID_KP_MILLI             6  /* Kp=0.006，决定纠偏力度 */
-#define LINE_TRACKING_PID_KD_MILLI            55  /* Kd=0.055，抑制位置突变 */
+#define LINE_TRACKING_PID_KP_MILLI             1  /* Kp=0.006，决定纠偏力度 */
+#define LINE_TRACKING_PID_KD_MILLI            10  /* Kd=0.055，抑制位置突变 */
 #define LINE_TRACKING_TURN_LIMIT_PERCENT     150  /* turn上限=base的150% */
 #define LINE_TRACKING_DEADBAND                 0  /* 中心死区；0=关闭 */
-
-/* 直角弯参数。 */
-#define CORNER_ADVANCE_COUNTS               2000  /* 检测到直角后直行编码器计数 */
-#define CORNER_DETECT_FRAMES                  3  /* 连续确认帧数，去抖 */
-#define CORNER_TURN_TARGET_DEG10             900  /* 90° = 900个0.1° */
 
 /* 八路传感器从左到右的位置权重和整数缩放。 */
 #define LINE_TRACKING_POSITION_WEIGHTS {-7, -5, -3, -1, 1, 3, 5, 7}

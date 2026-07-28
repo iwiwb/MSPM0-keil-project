@@ -53,17 +53,7 @@ static TaskHandle_t g_speed_loop_task_handle = NULL;
 static TaskHandle_t g_attitude_task_handle = NULL;
 static volatile uint8_t g_distance_preset_index = 0U;
 
-/* 直角弯状态机 */
-typedef enum {
-    CORNER_IDLE,      /**< 正常灰度循迹 */
-    CORNER_ADVANCE,   /**< 检测到直角，直行一段距离 */
-    CORNER_TURN       /**< 原地角度闭环转向90° */
-} corner_state_t;
 
-static corner_state_t g_corner_state = CORNER_IDLE;
-static uint8_t g_corner_detect_count = 0U;  /**< 连续检测到直角的帧数 */
-static int32_t g_corner_advance_start = 0;  /**< 直行段起始编码器平均值 */
-static int8_t g_corner_direction = 0;       /**< +1=左转，-1=右转 */
 
 /* 直角弯参数在 line_tracking_config.h 中定义。 */
 
@@ -162,7 +152,23 @@ bool app_tasks_get_yaw_status(app_yaw_status_t *out)
 /* ═══════════════════════════════════════════════════════════════════════════
  *  直角弯检测
  * ═══════════════════════════════════════════════════════════════════════════ */
+/* 直角弯状态机 */
+typedef enum {
+    CORNER_IDLE,               /**< 正常灰度循迹 */
+    CORNER_ADVANCE,            /**< 检测到直角，直行一段距离 */
+    CORNER_TURN_WAIT_ATTITUDE, /**< 制动并等待有效yaw */
+    CORNER_TURN_ACTIVE         /**< 原地角度闭环转向90° */
+} corner_state_t;
 
+static corner_state_t g_corner_state = CORNER_IDLE;
+static uint8_t g_corner_detect_count = 0U;  /**< 连续检测到直角的帧数 */
+static int32_t g_corner_advance_start = 0;  /**< 直行段起始编码器平均值 */
+static int8_t g_corner_direction = 0;       /**< +1=左转，-1=右转 */
+
+/* 直角弯参数。 */
+#define CORNER_ADVANCE_COUNTS               3500  /* 检测到直角后直行编码器计数 */
+#define CORNER_DETECT_FRAMES                  1  /* 连续确认帧数，去抖 */
+#define CORNER_TURN_TARGET_DEG10             900  /* 90° = 900个0.1° */
 /** 检查当前灰度帧是否为直角弯。返回+1=左弯，-1=右弯，0=否。 */
 static int8_t detect_corner(const app_line_tracking_status_t *status)
 {
@@ -183,6 +189,24 @@ static int8_t detect_corner(const app_line_tracking_status_t *status)
         return -1;
     }
     return 0;
+}
+
+/**
+ * 机动期间只推进原循迹的总距离，不运行灰度PD。
+ * @return true=原定距仍在运行；false=已达到总距离并结束机动。
+ */
+static bool corner_update_total_distance(void)
+{
+    app_line_tracking_status_t status;
+
+    line_tracking_service_step_10ms();
+    if (!app_tasks_get_line_tracking_status(&status) || !status.active) {
+        (void)speed_service_set_target(0, 0);
+        line_tracking_service_resume();
+        g_corner_state = CORNER_IDLE;
+        return false;
+    }
+    return true;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -308,9 +332,13 @@ static void tracking_task(void *pvParameters)
         }
 
         case CORNER_ADVANCE: {
+            if (!corner_update_total_distance()) {
+                break;
+            }
+
             /* 两轮同速直行，直到达到直行段计数。 */
-            speed_service_set_target(LINE_TRACKING_DEFAULT_BASE_RPM,
-                                     LINE_TRACKING_DEFAULT_BASE_RPM);
+            (void)speed_service_set_target(LINE_TRACKING_DEFAULT_BASE_RPM,
+                                           LINE_TRACKING_DEFAULT_BASE_RPM);
             speed_service_state_t speed = {0};
             (void)speed_service_get_state(&speed);
             int32_t current_avg =
@@ -320,32 +348,44 @@ static void tracking_task(void *pvParameters)
                 travelled = -travelled;
             }
             if (travelled >= CORNER_ADVANCE_COUNTS) {
-                g_corner_state = CORNER_TURN;
+                /* 直行完成后立即制动；姿态无效时原地等待，不再沿用直行目标。 */
+                (void)speed_service_set_target(0, 0);
+                g_corner_state = CORNER_TURN_WAIT_ATTITUDE;
             }
             break;
         }
 
-        case CORNER_TURN: {
-            /* 读取当前yaw，设置相对90°目标，原地转向。 */
+        case CORNER_TURN_WAIT_ATTITUDE: {
+            if (!corner_update_total_distance()) {
+                break;
+            }
+
+            /* 用户选择一直等待：等待期间保持制动，直到姿态有效。 */
+            (void)speed_service_set_target(0, 0);
             app_attitude_t att;
             if (app_tasks_get_attitude(&att) && att.valid) {
                 int32_t target_yaw = yaw_normalize_deg10(
                     att.yaw_deg10 +
                     g_corner_direction * CORNER_TURN_TARGET_DEG10);
-                (void)yaw_loop_service_set_target(0, target_yaw);
-                g_corner_state = CORNER_TURN + 1; /* 标记已设目标 */
+                if (yaw_loop_service_set_target(0, target_yaw)) {
+                    g_corner_state = CORNER_TURN_ACTIVE;
+                }
             }
             break;
         }
 
-        default: {
-            /* CORNER_TURN+1：等待yaw到位，用户选择"一直等待"。 */
+        case CORNER_TURN_ACTIVE: {
+            if (!corner_update_total_distance()) {
+                break;
+            }
+
+            /* 10ms执行yaw角环，并把base+-turn转换成左右轮目标。 */
             (void)yaw_loop_service_step_10ms();
 
-            app_yaw_status_t yaw;
+            app_yaw_status_t yaw = {0};
             if (app_tasks_get_yaw_status(&yaw) && yaw.enabled) {
                 if (!yaw.attitude_valid) {
-                    speed_service_set_target(0, 0);
+                    (void)speed_service_set_target(0, 0);
                 } else {
                     int32_t left = yaw.base_speed_rpm - yaw.turn_rpm;
                     int32_t right = yaw.base_speed_rpm + yaw.turn_rpm;
@@ -356,13 +396,18 @@ static void tracking_task(void *pvParameters)
 
             if (yaw_loop_service_is_settled() &&
                 speed_service_wheels_stopped_snapshot()) {
-                /* 转向完成，恢复循迹。 */
-                yaw_loop_service_set_target(0, 0);
+                /* 转向完成，清零角环输出并恢复原循迹PD。 */
+                (void)speed_service_set_target(0, 0);
+                (void)yaw_loop_service_set_target(0, 0);
                 line_tracking_service_resume();
                 g_corner_state = CORNER_IDLE;
             }
             break;
         }
+
+        default:
+            g_corner_state = CORNER_IDLE;
+            break;
         }
 
         xTaskNotifyGive(g_speed_loop_task_handle);
@@ -428,7 +473,9 @@ static void oled_task(void *pvParameters)
             const char *state_str;
             if (g_corner_state == CORNER_ADVANCE) {
                 state_str = "ADVANCE";
-            } else if (g_corner_state >= CORNER_TURN) {
+            } else if (g_corner_state == CORNER_TURN_WAIT_ATTITUDE) {
+                state_str = "YAW WAIT";
+            } else if (g_corner_state == CORNER_TURN_ACTIVE) {
                 state_str = "TURN";
             } else if (!attitude_seen) {
                 state_str = "ICM...";

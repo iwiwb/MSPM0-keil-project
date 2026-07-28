@@ -13,8 +13,8 @@
 /* ═══════════════════════════════════════════════════════════════════════════
  *  速度环可调参数区
  * ═══════════════════════════════════════════════════════════════════════════ */
-#define PID_DEFAULT_KP_MILLI             80    /* Kp = 0.080 */
-#define PID_DEFAULT_KI_MILLI             50    /* Ki = 0.050 */
+#define PID_DEFAULT_KP_MILLI             350    /* Kp = 0.080 */
+#define PID_DEFAULT_KI_MILLI             280    /* Ki = 0.050 */
 #define PID_DEFAULT_KD_MILLI             0     /* Kd = 0，避免放大量化噪声 */
 #define PID_OUTPUT_MIN                   (-80) /* PWM 输出下限 */
 #define PID_OUTPUT_MAX                   (80)  /* PWM 输出上限 */
