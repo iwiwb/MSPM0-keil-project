@@ -37,6 +37,7 @@
 #define YAW_LOOP_SERVICE_H
 
 #include "task/app_tasks.h"
+#include "control/yaw_control.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -73,6 +74,15 @@ bool yaw_loop_service_step_10ms(void);
  */
 bool yaw_loop_service_set_target(int32_t base_speed_rpm,
                                  int32_t target_yaw_deg10);
+
+/** @brief 关闭 yaw、锁存急停或清除急停（清除后仍保持关闭）。 */
+void yaw_loop_service_disable(void);
+void yaw_loop_service_estop(void);
+void yaw_loop_service_clear_estop(void);
+
+/** @brief 在线应用/读取 yaw 调参配置。 */
+bool yaw_loop_service_set_config(const yaw_control_config_t *config);
+bool yaw_loop_service_get_config(yaw_control_config_t *config);
 
 /**
  * @brief  只读取出最新 yaw 状态快照。
