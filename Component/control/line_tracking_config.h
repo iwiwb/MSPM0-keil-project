@@ -10,7 +10,7 @@
 
 /* 日常调参区。 */
 #define LINE_TRACKING_PID_KP_MILLI             6  /* Kp=0.006，决定纠偏力度 */
-#define LINE_TRACKING_PID_KD_MILLI            25  /* Kd=0.025，抑制位置突变 */
+#define LINE_TRACKING_PID_KD_MILLI            55  /* Kd=0.025，抑制位置突变 */
 #define LINE_TRACKING_TURN_LIMIT_PERCENT     150  /* turn上限=base的150% */
 #define LINE_TRACKING_DEADBAND                 0  /* 中心死区；0=关闭 */
 
