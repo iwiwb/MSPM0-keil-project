@@ -30,14 +30,14 @@
  *  修改此处参数后重新编译即可生效。
  * ═══════════════════════════════════════════════════════════════════════════ */
 #define YAW_LOOP_PERIOD_MS             50     /* yaw 控制周期，与 speed 环 50ms 对齐 */
-#define YAW_PID_DEFAULT_KP_MILLI       120    /* Kp = 0.120，比例增益 */
+#define YAW_PID_DEFAULT_KP_MILLI       200    /* Kp = 0.200，比例增益 */
 #define YAW_PID_DEFAULT_KI_MILLI       0      /* 关闭积分，避免到位后积分残留 */
 #define YAW_PID_DEFAULT_KD_MILLI       240    /* Kd = 0.240，抑制加速后的超调 */
 #define YAW_PID_OUTPUT_LIMIT_RPM       180    /* PID 输出限幅 ±180 RPM */
 
 /* 动态限幅参数：限幅值 = 基础值 + 绝对误差 / 除数 */
-#define YAW_DYNAMIC_CAP_BASE_RPM       16     /* 适度加速版本的动态限幅基础值 */
-#define YAW_DYNAMIC_CAP_ERR_DIV        16     /* 误差每 16 个 0.1° 增加 1 RPM */
+#define YAW_DYNAMIC_CAP_BASE_RPM       50     /* 适度加速版本的动态限幅基础值 */
+#define YAW_DYNAMIC_CAP_ERR_DIV        5     /* 误差每 5 个 0.1° 增加 1 RPM */
 
 #define YAW_MIN_TURN_RPM               10     /* 死区外最小修正量，克服静摩擦 */
 #define YAW_DEADBAND_DEG10             12     /* 死区：1.2° 以内认为到位 */
@@ -50,7 +50,7 @@
 
 /* 小误差恢复曲线参数 */
 #define YAW_MIN_TURN_ZONE_DEG10        180    /* 恢复区：18° 以内启用连续恢复速度曲线 */
-#define YAW_TARGET_RAMP_STEP_DEG10     160    /* 每 50ms 最多改变 16°（320°/s） */
+#define YAW_TARGET_RAMP_STEP_DEG10     500    /* 每 50ms 最多改变 16°（320°/s） */
 #define YAW_RECOVER_MAX_TURN_RPM       16     /* 恢复曲线最大转向速度 */
 #define YAW_APPROACH_BRAKE_ZONE_DEG10  120    /* 保留的接近制动区参数 */
 #define YAW_APPROACH_DERR_DEG10        2      /* 快速接近判定阈值：0.2°/周期 */
